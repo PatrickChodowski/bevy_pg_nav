@@ -251,7 +251,38 @@ impl PGNavmesh {
         twice.abs() * 0.5
     }
 
-    pub(crate) fn islands_removal(&mut self){
+    /// Drops small disconnected patches (slivers, rooftops). `tile` is the map's XZ rect: a
+    /// patch touching its edge may go on in the next map (an island cut by the seam is a
+    /// small patch here, but part of a big one), so it's only held to ISLAND_MIN_AREA, not to
+    /// the share of this map's largest patch.
+    /// A flat four-sided navmesh, made in code (not baked from a scene): two triangles over
+    /// `corners` (in order round it), ready to spawn. For a temporary place to walk on (two
+    /// ships' decks lashed together, ...).
+    pub fn flat_quad(name: &str, corners: [Vec3; 4], typ: PGNavmeshType) -> Self {
+        let mut pgn = PGNavmesh { typ, name: name.to_string(), ..default() };
+        for (i, loc) in corners.iter().enumerate() {
+            pgn.vertices.insert(i as u32, PGVertex { index: i as u32, loc: *loc, polygons: Vec::new() });
+        }
+        // (Wound as the converted navmeshes are: reversed.)
+        for (index, tri) in [[2u32, 1, 0], [3, 2, 0]].into_iter().enumerate() {
+            pgn.polygons.insert(index as u32, PGPolygon { index: index as u32, vertices: tri.to_vec(), neighbours: HashSet::new() });
+        }
+        for (id, polygon) in pgn.polygons.iter() {
+            for v in polygon.vertices.iter() {
+                pgn.vertices.get_mut(v).unwrap().polygons.push(*id);
+            }
+        }
+        let ids: Vec<u32> = pgn.polygons.keys().copied().collect();
+        for id in ids {
+            let others: HashSet<u32> = pgn.polygons[&id].vertices.iter().flat_map(|v| pgn.vertices[v].polygons.iter().copied()).filter(|p| *p != id).collect();
+            pgn.polygons.get_mut(&id).unwrap().neighbours = others;
+        }
+        pgn.reorder_vertex_polygons();
+        pgn.bake();
+        pgn
+    }
+
+    pub(crate) fn islands_removal(&mut self, tile: Option<(Vec2, Vec2)>){
         let mut visited: HashSet<u32> = HashSet::new();
         let mut islands: Vec<Vec<u32>> = Vec::new();
 
@@ -300,8 +331,18 @@ impl PGNavmesh {
         let areas: Vec<f32> = islands.iter().map(|island| island.iter().map(|id| self.polygon_area(id)).sum()).collect();
         let largest = areas.iter().copied().fold(0.0_f32, f32::max);
         let min_area = ISLAND_MIN_AREA.max(largest * ISLAND_MIN_SHARE);
-        for (island, area) in islands.iter_mut().zip(areas) {
-            if area < min_area {
+        const EDGE_EPS: f32 = 0.5;
+        let on_edge = |id: &u32| -> bool {
+            let Some((lo, hi)) = tile else { return false };
+            self.polygon(id).vertices.iter().filter_map(|v| self.vertices.get(v)).any(|v| {
+                let p = v.loc.xz();
+                (p.x - lo.x).abs() < EDGE_EPS || (p.x - hi.x).abs() < EDGE_EPS || (p.y - lo.y).abs() < EDGE_EPS || (p.y - hi.y).abs() < EDGE_EPS
+            })
+        };
+        let at_edge: Vec<bool> = islands.iter().map(|island| island.iter().any(|id| on_edge(id))).collect();
+        for ((island, area), edge) in islands.iter_mut().zip(areas).zip(at_edge) {
+            let floor = if edge { ISLAND_MIN_AREA } else { min_area };
+            if area < floor {
                 for poly_id in island.iter(){
                     vertices_to_rm.extend(self.polygon(poly_id).vertices.iter());
                 }
@@ -537,7 +578,9 @@ impl PGNavmesh {
                         polys_buffer.extend(poly.neighbours.iter());
                         break;
                     }
-                    (_,_) => {panic!("Should not happen never");}
+                    // (A ray through more sides of one triangle than it has: bad input, e.g. a
+                    // polygon id from another navmesh. Not a blocker; no crash.)
+                    (_,_) => {return (false, len);}
                 }
 
             }

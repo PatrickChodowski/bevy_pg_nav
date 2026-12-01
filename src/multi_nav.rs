@@ -279,6 +279,9 @@ pub fn multi_nav_clamp_move(
 }
 
 
+/// How far off its navmesh (units) a path may start: it starts from the nearest point on it.
+const START_SNAP: f32 = 20.0;
+
 pub fn multi_nav_path_points(
     navs:         &Query<(Entity, &PGNavmesh)>,
     start:        &Vec2, 
@@ -313,6 +316,31 @@ pub fn multi_nav_path_points(
             break;
         }
     }
+
+    // A start just off the navmesh (a boat pushed onto a sandbank, someone at its very edge):
+    // the path starts from its nearest point, within START_SNAP, so they get back onto it.
+    let mut snapped_start: Option<Vec2> = None;
+    if maybe_start_data.is_none() {
+        let mut best: Option<(f32, Entity, &PGNavmesh, u32, Vec2)> = None;
+        for (nav_entity, nav) in navs.iter() {
+            if !agent_types.contains(&nav.typ) {
+                continue;
+            }
+            let Some((p, poly)) = nav.find_nearest_point_from_outside(start) else { continue };
+            let d = p.distance(*start);
+            if d <= START_SNAP && best.as_ref().is_none_or(|b| d < b.0) {
+                best = Some((d, nav_entity, nav, poly, p));
+            }
+        }
+        if let Some((d, nav_entity, nav, poly, p)) = best {
+            let polygon = nav.polygon(&poly);
+            let loc = Vec3::new(p.x, polygon.get_height(p, nav), p.y);
+            debug!("Start {start} is {d:.1} off the navmesh: from {p} instead");
+            maybe_start_data = Some((nav_entity, nav, polygon, loc));
+            snapped_start = Some(p);
+        }
+    }
+    let start = snapped_start.as_ref().unwrap_or(start);
 
     // No start_data is a problem
     let Some(start_data) = maybe_start_data else {

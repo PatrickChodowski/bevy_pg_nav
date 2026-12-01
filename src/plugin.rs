@@ -292,6 +292,7 @@ fn on_ready_navmesh(
     let Some(recast_navmesh) = ass_nav.get(trigger.0) else {return;};
     let navname = navgendata.name.clone();
     let water_heights = navgendata.water_heights.clone();
+    let tile = navgendata.tile;
 
     for (navmesh_type, ref mut nav_state) in navgendata.recast_handles.iter_mut(){
         if nav_state.1 {continue};
@@ -312,7 +313,7 @@ fn on_ready_navmesh(
 
         // pgn.cleanup_lower();
         pgn.reorder_vertex_polygons();
-        pgn.islands_removal();
+        pgn.islands_removal(tile);
         // Island removal can leave nothing (e.g. only a tiny patch of deep water). An empty
         // navmesh would be saved with infinite bounds (null in JSON) and fail to load.
         if pgn.polygons.is_empty() {
