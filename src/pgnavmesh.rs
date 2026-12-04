@@ -648,16 +648,19 @@ impl PGNavmesh {
         return best_point.map(|p| (p, best_polygon_id));
     }
 
+    /// Where this navmesh is saved in the default map folder, `./assets/game_map`.
     pub fn filename(&self) -> String {
-        let filename = match self.typ {
-            PGNavmeshType::Terrain => {
-                format!("./assets/game_map/{0}/navmesh/{0}_terrain.nav.json", self.name)
-            }
-            PGNavmeshType::Water => {
-                format!("./assets/game_map/{0}/navmesh/{0}_water.nav.json", self.name)
-            }
+        self.filename_in("./assets/game_map")
+    }
+
+    /// Where this navmesh is saved in the map folder `root`:
+    /// `{root}/{name}/navmesh/{name}_{terrain|water}.nav.json`.
+    pub fn filename_in(&self, root: &str) -> String {
+        let kind = match self.typ {
+            PGNavmeshType::Terrain => "terrain",
+            PGNavmeshType::Water => "water",
         };
-        return filename;
+        format!("{0}/{1}/navmesh/{1}_{kind}.nav.json", root.trim_end_matches('/'), self.name)
     }
 
     // TODO: implement
