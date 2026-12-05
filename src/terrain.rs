@@ -12,7 +12,7 @@ use bevy_pg_core::prelude::TerrainChunk;
 use crate::pgnavmesh::PGNavmeshType;
 use crate::plugin::{NavResources, NavStatic, NavmeshGenerationData};
 use crate::water::{NavSourcesReady, UnderwaterCeiling};
-use crate::statics::{collider_for, plan_object, world_height, NavOverrides};
+use crate::statics::{collider_for, plan_object, world_footprint, world_height, NavOverrides, SMALL_FOOTPRINT};
 use bevy_pg_core::prelude::EditorAsset;
 use crate::tools::{NavRay, IntersectionData, ray_triangle_intersection};
 
@@ -95,6 +95,11 @@ fn prepare_terrain_colliders(
             continue; // markers, spawners and water aren't physical obstacles
         }
         let Some(object_mesh) = meshes.get(&mesh3d.0) else { continue };
+        // (A small thing, a torch post: no obstacle, unless a rule says so.)
+        if overrides.rule_for(name).is_none() && world_footprint(object_mesh, transform).max_element() < SMALL_FOOTPRINT {
+            skipped += 1;
+            continue;
+        }
         let Some(plan) = plan_object(name, world_height(object_mesh, transform), min_height, &overrides) else {
             skipped += 1;
             continue;

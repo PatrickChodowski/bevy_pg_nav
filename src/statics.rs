@@ -114,6 +114,22 @@ fn local_bounds(mesh: &Mesh) -> Option<(Vec3, Vec3)> {
     Some(positions.iter().fold((first, first), |(lo, hi), p| (lo.min(Vec3::from(*p)), hi.max(Vec3::from(*p)))))
 }
 
+/// An object narrower than this (world units) both ways across is no obstacle unless a rule
+/// names it: a torch post, a stake, a thin pole (tall, but a walker passes it by; as an
+/// obstacle the navmesh got a hole round each, the agent radius wide, that the way went round).
+pub const SMALL_FOOTPRINT: f32 = 0.6;
+
+/// The object's width across (world units, x and z: its turn and scale applied).
+pub fn world_footprint(mesh: &Mesh, transform: &GlobalTransform) -> Vec2 {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return Vec2::ZERO };
+    let (mut lo, mut hi) = (Vec2::splat(f32::MAX), Vec2::splat(f32::MIN));
+    for p in positions {
+        let w = transform.transform_point(Vec3::from(*p)).xz();
+        (lo, hi) = (lo.min(w), hi.max(w));
+    }
+    if positions.is_empty() { Vec2::ZERO } else { hi - lo }
+}
+
 /// The mesh's triangles in world space.
 pub fn world_triangles(mesh: &Mesh, transform: &GlobalTransform) -> Vec<[Vec3; 3]> {
     let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return Vec::new() };

@@ -54,7 +54,10 @@ fn on_spawn_nav(
 /// navmeshes of neighbouring map tiles don't always meet: the bake can lose a sample cell along a
 /// tile's edge (1.33 for water, 0.6 for terrain), leaving a strip of nothing between them that
 /// no boat or walker would cross. Within this, they connect, and a move across jumps the strip
-/// (multi_nav_clamp_move).
+/// (multi_nav_clamp_move). Kept small: anything thinner than it lying along a seam (a spit of
+/// land, a wall) can be crossed. A tile baked without its neighbours loaded loses a cell on
+/// every edge, and two such tiles leave a strip wider than this: bake with the neighbours
+/// (the game's navmesh_seams test catches it).
 pub const SEAM_GAP: f32 = 1.5;
 
 /// XZ bounds of a navmesh triangle.
@@ -485,7 +488,7 @@ mod pair_tests {
         assert!(!polygon_pairs(&a, &grid_nav(4.00001, 4)).is_empty(), "rounding");
         // The bake's lost cell along a tile edge (water: 1.33).
         assert!(!polygon_pairs(&a, &grid_nav(4.0 + 1.33, 4)).is_empty(), "a lost sample cell");
-        assert!(polygon_pairs(&a, &grid_nav(4.0 + 2.0, 4)).is_empty(), "a real gap doesn't");
+        assert!(polygon_pairs(&a, &grid_nav(4.0 + SEAM_GAP + 0.5, 4)).is_empty(), "a real gap doesn't");
     }
 
     /// West of Bergen (north_europe_11_9 into the open sea of 10_9): 11_9's water navmesh stops
