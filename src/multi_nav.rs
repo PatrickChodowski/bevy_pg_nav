@@ -230,6 +230,17 @@ pub fn multi_nav_clamp_move(
         return (current_nav_entity, pos, current_polygon_id)
     };
 
+    // Across the seam into a neighbouring tile's navmesh, onto it: there. (Its polygon needn't be
+    // one paired with this one at the seam: a step across lands a little in, and the nearest
+    // point of a paired polygon put it off where it was going, up to the better part of a unit
+    // sideways: a boat read that as running onto rocks.)
+    for other_nav_entity in current_nav.conns.keys() {
+        let Ok((_entity, other_nav)) = navs.get(*other_nav_entity) else {continue};
+        if let Some((poly, pos)) = other_nav.has_point(&target) {
+            return (*other_nav_entity, pos, poly.index);
+        }
+    }
+
     let mut candidates: Vec<(Entity, &PGNavmesh, u32)> = Vec::new();
     
     // Check neighbouring polygons from the same navmesh
@@ -528,6 +539,48 @@ mod pair_tests {
                 (nav, at, poly) = (n, p.xz(), pid);
             }
             assert_eq!(nav, e, "back into 11_9, at {at}");
+        }).unwrap();
+    }
+
+    /// East of Arkona (north_europe_13_12 into 12_12 at x = 5200): a boat stepping across the
+    /// seam lands where she steps, not off it (she ran "onto rocks" in open water there: the
+    /// step was put on the nearest polygon paired at the seam, up to 0.7 off). Skipped without
+    /// the game's maps.
+    #[test]
+    fn a_step_across_a_seam_lands_where_it_goes() {
+        use bevy::ecs::system::RunSystemOnce;
+        let load = |name: &str| -> Option<PGNavmesh> {
+            let path = format!("../doomhalla/assets/game_map/{name}/navmesh/{name}_water.nav.json");
+            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+        };
+        let (Some(mut a), Some(mut b)) = (load("north_europe_12_12"), load("north_europe_13_12")) else { return };
+        let mut world = World::new();
+        let (ea, eb) = (world.spawn_empty().id(), world.spawn_empty().id());
+        let pairs = polygon_pairs(&a, &b);
+        a.conns.insert(eb, pairs.clone());
+        b.conns.insert(ea, pairs.iter().map(|&(x, y)| (y, x)).collect());
+        world.entity_mut(ea).insert(a);
+        world.entity_mut(eb).insert(b);
+        world.run_system_once(move |navs: Query<(Entity, &PGNavmesh)>| {
+            let on = |p: Vec2| navs.iter().any(|(_, n)| n.has_point(&p).is_some());
+            let mut off = Vec::new();
+            for xi in 0..60 {
+                for zi in 0..60 {
+                    let start = Vec2::new(5140.0 + xi as f32 * 1.37, 5030.0 + zi as f32 * 1.53);
+                    let Some((nav, poly)) = navs.iter().find_map(|(e, n)| n.has_point(&start).map(|(p, _)| (e, p.index))) else { continue };
+                    for k in 0..8 {
+                        let target = start + Vec2::from_angle(k as f32 * std::f32::consts::FRAC_PI_4) * 0.3;
+                        if !on(target) {
+                            continue;
+                        }
+                        let (_, p, _) = multi_nav_clamp_move(nav, poly, target, &navs);
+                        if p.xz().distance(target) > 0.01 {
+                            off.push((start, target, p.xz()));
+                        }
+                    }
+                }
+            }
+            assert!(off.is_empty(), "{} steps landed off where they went, e.g. {:?}", off.len(), off.first());
         }).unwrap();
     }
 
