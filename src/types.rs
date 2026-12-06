@@ -210,7 +210,11 @@ impl PGPolygon {
         }
     }
 
-    pub(crate) fn closest_point(&self, p: &Vec2, pgn: &PGNavmesh) -> Vec2 {
+    /// The point of this triangle nearest `p` (x, z): `(exact, inset)`. `exact` is on it (`p`
+    /// itself if inside); `inset` is that moved in from the edge towards the triangle's middle,
+    /// by EPSILON at most and never more than half way (a small triangle's edge point moved the
+    /// whole EPSILON overshot it, out the other side: off the navmesh). Compare by `exact`.
+    pub(crate) fn closest_point(&self, p: &Vec2, pgn: &PGNavmesh) -> (Vec2, Vec2) {
 
         const EPSILON: f32 = 5.0;
         let [a3, b3, c3] = self.locs(pgn);
@@ -220,6 +224,7 @@ impl PGPolygon {
                 
         // Calculate triangle center for offsetting
         let center = (a + b + c) / 3.0;
+        let inset = |q: Vec2| q + (center - q).normalize_or_zero() * EPSILON.min(q.distance(center) * 0.5);
         
         // Check if P in vertex region outside A
         let ab = b - a;
@@ -228,7 +233,7 @@ impl PGPolygon {
         let d1 = ab.dot(ap);
         let d2 = ac.dot(ap);
         if d1 <= 0.0 && d2 <= 0.0 {
-            return a + (center - a).normalize() * EPSILON;
+            return (a, inset(a));
         }
         
         // Check if P in vertex region outside B
@@ -236,7 +241,7 @@ impl PGPolygon {
         let d3 = ab.dot(bp);
         let d4 = ac.dot(bp);
         if d3 >= 0.0 && d4 <= d3 {
-            return b + (center - b).normalize() * EPSILON;
+            return (b, inset(b));
         }
         
         // Check if P in edge region of AB
@@ -244,7 +249,7 @@ impl PGPolygon {
         if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
             let v = d1 / (d1 - d3);
             let edge_point = a + ab * v;
-            return edge_point + (center - edge_point).normalize() * EPSILON;
+            return (edge_point, inset(edge_point));
         }
         
         // Check if P in vertex region outside C
@@ -252,7 +257,7 @@ impl PGPolygon {
         let d5 = ab.dot(cp);
         let d6 = ac.dot(cp);
         if d6 >= 0.0 && d5 <= d6 {
-            return c + (center - c).normalize() * EPSILON;
+            return (c, inset(c));
         }
         
         // Check if P in edge region of AC
@@ -260,7 +265,7 @@ impl PGPolygon {
         if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
             let w = d2 / (d2 - d6);
             let edge_point = a + ac * w;
-            return edge_point + (center - edge_point).normalize() * EPSILON;
+            return (edge_point, inset(edge_point));
         }
         
         // Check if P in edge region of BC
@@ -268,14 +273,15 @@ impl PGPolygon {
         if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
             let w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
             let edge_point = b + (c - b) * w;
-            return edge_point + (center - edge_point).normalize() * EPSILON;
+            return (edge_point, inset(edge_point));
         }
         
         // P inside face region - use barycentric coordinates (no offset needed)
         let denom = 1.0 / (va + vb + vc);
         let v = vb * denom;
         let w = vc * denom;
-        a + ab * v + ac * w
+        let inside = a + ab * v + ac * w;
+        (inside, inside)
     }
 }
 

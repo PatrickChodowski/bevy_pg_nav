@@ -599,8 +599,8 @@ impl PGNavmesh {
         let mut best_polygon_id = 0;
         
         for (&poly_id, polygon) in self.polygons.iter() {
-            let closest = polygon.closest_point(origin, &self);
-            let dist_sq = closest.distance_squared(*origin);
+            let (exact, closest) = polygon.closest_point(origin, &self);
+            let dist_sq = exact.distance_squared(*origin);
             
             if dist_sq < best_dist_sq {
                 best_dist_sq = dist_sq;
@@ -629,8 +629,8 @@ impl PGNavmesh {
 
             visited.insert(poly_id);
             let polygon = self.polygon(&poly_id);
-            let closest = polygon.closest_point(target, &self);
-            let dist = closest.distance_squared(*target);
+            let (exact, closest) = polygon.closest_point(target, &self);
+            let dist = exact.distance_squared(*target);
             
             if dist < best_dist {
                 best_dist = dist;
