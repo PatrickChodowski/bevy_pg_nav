@@ -43,6 +43,42 @@ impl Path {
         self.path.extend(other.path.drain(..));
     }
 
+    /// The way's corners moved in off the navmesh's edges, by `agent_radius` at most: each only
+    /// as far as it stays on the navmesh (`on`), half as far and half again till it does, else
+    /// not at all. Its end isn't moved: it's where it was asked to go. (Each by the whole radius,
+    /// 5 for a character, a corner on a jetty 3 wide was moved out over the water, and its end
+    /// 5 off where they'd been sent: they walked into the sea.)
+    pub fn offset_inward_on(
+        &self,
+        start_point: Vec2,
+        agent_radius: f32,
+        on: impl Fn(Vec2) -> bool,
+    ) -> Path {
+        let mut moved = self.offset_inward(start_point, agent_radius);
+        let n = self.path.len();
+        for i in 0..n {
+            let curr = self.path[i];
+            if i == n - 1 {
+                moved.path[i] = curr;
+                continue;
+            }
+            let full = moved.path[i] - curr;
+            let mut r = 1.0;
+            moved.path[i] = curr;
+            for _ in 0..4 {
+                let p = curr + full * r;
+                if on(p) {
+                    moved.path[i] = p;
+                    break;
+                }
+                r *= 0.5;
+            }
+        }
+        // (Its length as offset_inward counts it: between its points.)
+        moved.length = moved.path.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        moved
+    }
+
     pub fn offset_inward(
         &self, 
         start_point: Vec2, 

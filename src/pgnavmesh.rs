@@ -156,7 +156,7 @@ impl PGNavmesh {
                     if DEBUG {
                         info!(" [Debug] found");
                     }
-                    let offset_path = path.offset_inward(*start, agent_radius);
+                    let offset_path = path.offset_inward_on(*start, agent_radius, |p| self.has_point(&p).is_some());
                     Some((offset_path, start_polygon_id, end_polygon_id))
                 }
                 SearchStep::NotFound => {

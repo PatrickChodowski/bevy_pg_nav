@@ -70,7 +70,7 @@ fn triangle_bounds(poly: &PGPolygon, nav: &PGNavmesh) -> (Vec2, Vec2) {
 /// navmeshes connect. Only triangles in the strip where the navmeshes' bounds overlap can
 /// touch, and those are bucketed on a grid, so neighbouring map tiles with tens of thousands
 /// of polygons each cost only their seam, not every pair (which froze the game).
-pub(crate) fn polygon_pairs(a: &PGNavmesh, b: &PGNavmesh) -> Vec<(u32, u32)> {
+pub fn polygon_pairs(a: &PGNavmesh, b: &PGNavmesh) -> Vec<(u32, u32)> {
     // Touching, or within the seam gap.
     const EPS: f32 = SEAM_GAP;
     let bounds = |nav: &PGNavmesh| -> Vec<(u32, Vec2, Vec2)> {
