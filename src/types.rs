@@ -326,7 +326,7 @@ fn sat_separated(a: &[Vec3; 3], b: &[Vec3; 3]) -> bool {
 }
 
 /// Separated on some axis by more than `gap` (world units).
-fn sat_separated_by(a: &[Vec3; 3], b: &[Vec3; 3], gap: f32) -> bool {
+pub(crate) fn sat_separated_by(a: &[Vec3; 3], b: &[Vec3; 3], gap: f32) -> bool {
     for verts in [a, b] {
         for i in 0..3 {
             let p = verts[i];

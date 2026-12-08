@@ -1,6 +1,8 @@
 use bevy::prelude::*;
 use bevy::platform::collections::{HashSet};
+use bevy::tasks::{block_on, futures_lite::future, AsyncComputeTaskPool, Task};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::pgnavmesh::{PGNavmesh, PGNavmeshType, closest_point_on_triangle_2d};
 use crate::pathfinding::Path;
@@ -13,41 +15,92 @@ impl Plugin for PGMultiNavPlugin {
     fn build(&self, app: &mut App) {
         app
         .add_message::<ConnectNavs>()
+        .init_resource::<SeamTasks>()
         .add_observer(on_spawn_nav)
         .add_observer(on_despawn_nav)
-        .add_systems(Update, connect_navs.run_if(on_message::<ConnectNavs>))
+        .add_systems(Update, (finish_seams.run_if(|t: Res<SeamTasks>| !t.0.is_empty()), connect_navs.run_if(on_message::<ConnectNavs>)).chain())
         ;
     }
 }
 
+/// A navmesh's triangles (polygon id, its corners) and their XZ extent, made once when it
+/// arrives, shared with the seam tasks (no copy of the navmesh).
+#[derive(Component, Clone)]
+pub struct NavTriangles {
+    tris:   Arc<Vec<(u32, [Vec3; 3])>>,
+    lo:     Vec2,
+    hi:     Vec2,
+}
+
+impl NavTriangles {
+    pub fn of(nav: &PGNavmesh) -> Self {
+        let tris: Vec<(u32, [Vec3; 3])> = nav.polygons.iter().map(|(id, p)| (*id, p.locs(nav))).collect();
+        let (lo, hi) = tris.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), (_, t)| {
+            (lo.min(t[0].xz()).min(t[1].xz()).min(t[2].xz()), hi.max(t[0].xz()).max(t[1].xz()).max(t[2].xz()))
+        });
+        Self { tris: Arc::new(tris), lo, hi }
+    }
+
+    /// Whether two navmeshes' extents come within the seam gap of each other.
+    fn near(&self, other: &Self) -> bool {
+        let (lo, hi) = (self.lo.max(other.lo) - SEAM_GAP, self.hi.min(other.hi) + SEAM_GAP);
+        lo.x <= hi.x && lo.y <= hi.y
+    }
+}
+
+/// Seam matching running in the background: (new navmesh, neighbour, the pairs).
+#[derive(Resource, Default)]
+struct SeamTasks(Vec<(Entity, Entity, Task<Vec<(u32, u32)>>)>);
+
+/// A navmesh arriving: its triangles, and the seams with every navmesh of its kind it comes near
+/// worked out in the background (tens of ms for neighbouring map tiles of ~20,000 polygons each,
+/// a hitch on the main thread). They're connected once done (finish_seams), a frame or two later.
 fn on_spawn_nav(
-    trigger:    On<Add<PGNavmesh>>,
-    navs:       Query<(Entity, &PGNavmesh)>,
-    mut writer: MessageWriter<ConnectNavs>,
+    trigger:   On<Add<PGNavmesh>>,
+    mut commands: Commands,
+    navs:      Query<(Entity, &PGNavmesh, Option<&NavTriangles>)>,
+    mut tasks: ResMut<SeamTasks>,
 ){
+    let Ok((a_entity, a_nav, _)) = navs.get(trigger.entity) else {return};
+    let a_tris = NavTriangles::of(a_nav);
+    commands.entity(a_entity).insert(a_tris.clone());
+    let pool = AsyncComputeTaskPool::get();
 
-    let Ok((a_entity, a_nav)) = navs.get(trigger.entity) else {return};
-
-    for (entity, nav) in navs.iter(){
+    for (entity, nav, tris) in navs.iter(){
 
         // Only neighbouring navmeshes of the same kind (terrain-terrain across map chunks,
         // water-water). Terrain and water overlap in the shallows but mustn't be joined.
         if entity == a_entity || nav.typ != a_nav.typ {
             continue;
         }
-
-        let poly_pairs = polygon_pairs(a_nav, nav);
-
-        if poly_pairs.len() > 0 {
-            // polygon_pairs are (a_nav polygon, nav polygon): entity1 must be a_entity.
-            writer.write(ConnectNavs{
-                nav_entity1: a_entity,
-                nav_entity2: entity,
-                polygon_pairs: poly_pairs
-            });
+        let b_tris = match tris {
+            Some(t) => t.clone(),
+            None => {
+                // (Arrived this same frame: its own observer adds them; made here as well.)
+                let t = NavTriangles::of(nav);
+                commands.entity(entity).insert(t.clone());
+                t
+            }
+        };
+        if !a_tris.near(&b_tris) {
+            continue;
         }
+        let (a, b) = (a_tris.tris.clone(), b_tris.tris.clone());
+        // polygon pairs are (a polygon, b polygon): entity1 must be a_entity.
+        tasks.0.push((a_entity, entity, pool.spawn(async move { triangle_pairs(&a, &b) })));
     }
 
+}
+
+/// Seam tasks that are done: their navmeshes connected (if both are still there).
+fn finish_seams(mut tasks: ResMut<SeamTasks>, navs: Query<(), With<PGNavmesh>>, mut writer: MessageWriter<ConnectNavs>) {
+    tasks.0.retain_mut(|(a, b, task)| {
+        let Some(pairs) = block_on(future::poll_once(task)) else { return true };
+        if !pairs.is_empty() && navs.contains(*a) && navs.contains(*b) {
+            writer.write(ConnectNavs { nav_entity1: *a, nav_entity2: *b, polygon_pairs: pairs });
+        }
+        false
+    });
 }
 
 /// How far apart (world units) neighbouring navmeshes' triangles may be and still connect. The
@@ -71,13 +124,18 @@ fn triangle_bounds(poly: &PGPolygon, nav: &PGNavmesh) -> (Vec2, Vec2) {
 /// touch, and those are bucketed on a grid, so neighbouring map tiles with tens of thousands
 /// of polygons each cost only their seam, not every pair (which froze the game).
 pub fn polygon_pairs(a: &PGNavmesh, b: &PGNavmesh) -> Vec<(u32, u32)> {
+    triangle_pairs(&NavTriangles::of(a).tris, &NavTriangles::of(b).tris)
+}
+
+/// polygon_pairs on the navmeshes' triangles (polygon id, corners).
+fn triangle_pairs(a: &[(u32, [Vec3; 3])], b: &[(u32, [Vec3; 3])]) -> Vec<(u32, u32)> {
     // Touching, or within the seam gap.
     const EPS: f32 = SEAM_GAP;
-    let bounds = |nav: &PGNavmesh| -> Vec<(u32, Vec2, Vec2)> {
-        nav.polygons.iter().map(|(id, p)| { let (lo, hi) = triangle_bounds(p, nav); (*id, lo, hi) }).collect()
+    let bounds = |tris: &[(u32, [Vec3; 3])]| -> Vec<(usize, Vec2, Vec2)> {
+        tris.iter().enumerate().map(|(i, (_, t))| (i, t[0].xz().min(t[1].xz()).min(t[2].xz()), t[0].xz().max(t[1].xz()).max(t[2].xz()))).collect()
     };
     let (ba, bb) = (bounds(a), bounds(b));
-    let extent = |v: &[(u32, Vec2, Vec2)]| v.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), (_, l, h)| (lo.min(*l), hi.max(*h)));
+    let extent = |v: &[(usize, Vec2, Vec2)]| v.iter().fold((Vec2::MAX, Vec2::MIN), |(lo, hi), (_, l, h)| (lo.min(*l), hi.max(*h)));
     let ((alo, ahi), (blo, bhi)) = (extent(&ba), extent(&bb));
     let (lo, hi) = (alo.max(blo) - EPS, ahi.min(bhi) + EPS);
     if lo.x > hi.x || lo.y > hi.y {
@@ -111,8 +169,8 @@ pub fn polygon_pairs(a: &PGNavmesh, b: &PGNavmesh) -> Vec<(u32, u32)> {
 
     let mut pairs = Vec::new();
     let mut seen = vec![usize::MAX; cb.len()];
-    for (i, (a_id, l, h)) in ca.iter().enumerate() {
-        let a_poly = &a.polygons[a_id];
+    for (i, (ai, l, h)) in ca.iter().enumerate() {
+        let (a_id, a_tri) = &a[*ai];
         let ((c0, r0), (c1, r1)) = (to_cell(*l - EPS), to_cell(*h + EPS));
         for r in r0..=r1 {
             for c in c0..=c1 {
@@ -121,8 +179,9 @@ pub fn polygon_pairs(a: &PGNavmesh, b: &PGNavmesh) -> Vec<(u32, u32)> {
                         continue; // already tested from another cell
                     }
                     seen[k] = i;
-                    let (b_id, bl, bh) = &cb[k];
-                    if touches(*l - EPS, *h + EPS, *bl, *bh) && a_poly.touches(&b.polygons[b_id], a, b, EPS) {
+                    let (bi, bl, bh) = &cb[k];
+                    let (b_id, b_tri) = &b[*bi];
+                    if touches(*l - EPS, *h + EPS, *bl, *bh) && !crate::types::sat_separated_by(a_tri, b_tri, EPS) {
                         pairs.push((*a_id, *b_id));
                     }
                 }
