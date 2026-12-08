@@ -399,6 +399,11 @@ pub fn multi_nav_path_points(
             if !agent_types.contains(&nav.typ) {
                 continue;
             }
+            // (Its nearest point is looked for over all its polygons: only navmeshes that can
+            // have one within reach. A start far from every loaded navmesh then costs nothing.)
+            if nav.distance_to_extent(start).is_some_and(|d| d > START_SNAP) {
+                continue;
+            }
             let Some((p, poly)) = nav.find_nearest_point_from_outside(start) else { continue };
             let d = p.distance(*start);
             if d <= START_SNAP && best.as_ref().is_none_or(|b| d < b.0) {
@@ -507,6 +512,32 @@ mod pair_tests {
     use super::*;
     use crate::types::PGVertex;
     use bevy::platform::collections::HashSet;
+
+    /// Neighbouring navmeshes get connected both ways (seams worked out in the background),
+    /// whether they arrive in the same frame or one after the other.
+    #[test]
+    fn neighbours_get_connected() {
+        for same_frame in [true, false] {
+            let mut app = App::new();
+            app.add_plugins(MinimalPlugins).add_plugins(PGMultiNavPlugin);
+            let a = app.world_mut().spawn(grid_nav(0.0, 4)).id();
+            if !same_frame {
+                app.update();
+            }
+            let b = app.world_mut().spawn(grid_nav(4.0, 4)).id();
+            for _ in 0..200 {
+                app.update();
+                let w = app.world();
+                if w.get::<PGNavmesh>(a).unwrap().conns.contains_key(&b) && w.get::<PGNavmesh>(b).unwrap().conns.contains_key(&a) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let w = app.world();
+            assert!(w.get::<PGNavmesh>(a).unwrap().conns.get(&b).is_some_and(|c| !c.is_empty()), "a -> b (same frame: {same_frame})");
+            assert!(w.get::<PGNavmesh>(b).unwrap().conns.get(&a).is_some_and(|c| !c.is_empty()), "b -> a (same frame: {same_frame})");
+        }
+    }
 
     /// A navmesh of 2 triangles per cell over `cells` x `cells` unit cells starting at `x0`.
     fn grid_nav(x0: f32, cells: u32) -> PGNavmesh {

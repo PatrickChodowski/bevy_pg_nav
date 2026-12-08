@@ -10,6 +10,18 @@ impl BVH {
     pub(crate) fn empty() -> Self {
         BVH {data: Vec::new()}
     } 
+    /// The XZ extent of all the boxes (None: no boxes).
+    pub(crate) fn extent(&self) -> Option<(Vec2, Vec2)> {
+        let mut nodes = self.data.iter();
+        let first = nodes.next()?;
+        let (mut lo, mut hi) = (Vec2::new(first.aabb.min_x, first.aabb.min_z), Vec2::new(first.aabb.max_x, first.aabb.max_z));
+        for node in nodes {
+            lo = lo.min(Vec2::new(node.aabb.min_x, node.aabb.min_z));
+            hi = hi.max(Vec2::new(node.aabb.max_x, node.aabb.max_z));
+        }
+        Some((lo, hi))
+    }
+
     /// Moves every box by `by` (x, z).
     pub(crate) fn translate(&mut self, by: Vec2) {
         for node in &mut self.data {

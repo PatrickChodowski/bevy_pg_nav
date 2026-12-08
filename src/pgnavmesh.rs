@@ -593,6 +593,13 @@ impl PGNavmesh {
         return (false, 0.0);
     }
 
+    /// How far (XZ) a point is from the navmesh's extent (0 inside it): from the search tree's
+    /// boxes, so it's cheap. None: no extent (an empty navmesh).
+    pub fn distance_to_extent(&self, p: &Vec2) -> Option<f32> {
+        let (lo, hi) = self.bvh.extent()?;
+        Some(p.distance(p.clamp(lo, hi)))
+    }
+
     pub fn find_nearest_point_from_outside(&self, origin: &Vec2) -> Option<(Vec2, u32)> {
         let mut best_point = None;
         let mut best_dist_sq = f32::INFINITY;
