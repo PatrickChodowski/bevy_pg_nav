@@ -648,6 +648,16 @@ impl PGNavmesh {
         return best_point.map(|p| (p, best_polygon_id));
     }
 
+    /// Moves the whole navmesh by `by` (world units): every vertex and the search tree's boxes.
+    /// For a map placed somewhere else than it was made (e.g. a game keeping a far-off part of
+    /// its world near the origin).
+    pub fn translate(&mut self, by: Vec3) {
+        for vertex in self.vertices.values_mut() {
+            vertex.loc += by;
+        }
+        self.bvh.translate(by.xz());
+    }
+
     /// Where this navmesh is saved in the default map folder, `./assets/game_map`.
     pub fn filename(&self) -> String {
         self.filename_in("./assets/game_map")

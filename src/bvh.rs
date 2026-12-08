@@ -10,6 +10,16 @@ impl BVH {
     pub(crate) fn empty() -> Self {
         BVH {data: Vec::new()}
     } 
+    /// Moves every box by `by` (x, z).
+    pub(crate) fn translate(&mut self, by: Vec2) {
+        for node in &mut self.data {
+            node.aabb.min_x += by.x;
+            node.aabb.max_x += by.x;
+            node.aabb.min_z += by.y;
+            node.aabb.max_z += by.y;
+        }
+    }
+
     /// Drops a polygon from every leaf. Boxes keep their size, so the tree stays valid.
     pub(crate) fn remove_polygon(&mut self, id: u32) {
         for node in &mut self.data {
