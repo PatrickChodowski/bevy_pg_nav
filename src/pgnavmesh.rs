@@ -259,12 +259,30 @@ impl PGNavmesh {
     /// `corners` (in order round it), ready to spawn. For a temporary place to walk on (two
     /// ships' decks lashed together, ...).
     pub fn flat_quad(name: &str, corners: [Vec3; 4], typ: PGNavmeshType) -> Self {
+        Self::from_triangles(name, &corners, &[[2, 1, 0], [3, 2, 0]], typ)
+    }
+
+    /// A strip, its width and height changing along it (a ship's deck): `rows` along it, each from
+    /// one edge to the other; wound as flat_quad's corners are (the first edge forward, the other
+    /// back).
+    pub fn strip(name: &str, rows: &[(Vec3, Vec3)], typ: PGNavmeshType) -> Self {
+        let points: Vec<Vec3> = rows.iter().flat_map(|(a, b)| [*a, *b]).collect();
+        let triangles: Vec<[u32; 3]> = (0..rows.len().saturating_sub(1) as u32)
+            .flat_map(|i| {
+                let (a0, b0, a1, b1) = (i * 2, i * 2 + 1, i * 2 + 2, i * 2 + 3);
+                [[b1, a1, a0], [b0, b1, a0]]
+            })
+            .collect();
+        Self::from_triangles(name, &points, &triangles, typ)
+    }
+
+    /// (Wound as the converted navmeshes are: reversed.)
+    fn from_triangles(name: &str, points: &[Vec3], triangles: &[[u32; 3]], typ: PGNavmeshType) -> Self {
         let mut pgn = PGNavmesh { typ, name: name.to_string(), ..default() };
-        for (i, loc) in corners.iter().enumerate() {
+        for (i, loc) in points.iter().enumerate() {
             pgn.vertices.insert(i as u32, PGVertex { index: i as u32, loc: *loc, polygons: Vec::new() });
         }
-        // (Wound as the converted navmeshes are: reversed.)
-        for (index, tri) in [[2u32, 1, 0], [3, 2, 0]].into_iter().enumerate() {
+        for (index, tri) in triangles.iter().enumerate() {
             pgn.polygons.insert(index as u32, PGPolygon { index: index as u32, vertices: tri.to_vec(), neighbours: HashSet::new() });
         }
         for (id, polygon) in pgn.polygons.iter() {
