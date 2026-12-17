@@ -23,7 +23,8 @@
 //! ```
 //!
 //! `shape`: `"mesh"` (default, exact), `"hull"` (convex hull: faster, fills concave parts),
-//! `"box"` (bounding box) or `"none"` (ignored). `terrain` / `water` (default true): whether the
+//! `"box"` (bounding box), `"deck"` (the mesh up to its deck: a dock without its posts) or
+//! `"none"` (ignored). `terrain` / `water` (default true): whether the
 //! object takes part in that navmesh. A rule also overrides the low-object skip.
 
 use avian3d::prelude::{Collider, Rotation};
@@ -44,6 +45,10 @@ pub enum NavShape {
     Box,
     /// Not an obstacle at all.
     None,
+    /// For the terrain navmesh, the mesh without what rises above its deck (its largest level
+    /// up-facing surface): a dock without its posts, so no one stands on a post (the water
+    /// navmesh has the whole mesh, posts and all). See `deck_only`.
+    Deck,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -93,7 +98,8 @@ pub fn plan_object(name: &str, height: f32, min_height: f32, overrides: &NavOver
 /// The collider for `shape`, in the mesh's own (local) space.
 pub fn collider_for(mesh: &Mesh, shape: NavShape) -> Option<Collider> {
     match shape {
-        NavShape::Mesh => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
+        // (A deck's cut by `deck_only` first, which needs the object's up; uncut, the mesh.)
+        NavShape::Mesh | NavShape::Deck => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
         NavShape::Hull => Collider::convex_hull_from_mesh(mesh),
         NavShape::Box => {
             let (min, max) = local_bounds(mesh)?;
@@ -143,6 +149,46 @@ pub fn world_triangles(mesh: &Mesh, transform: &GlobalTransform) -> Vec<[Vec3; 3
         .chunks_exact(3)
         .filter_map(|t| Some([*world.get(t[0])?, *world.get(t[1])?, *world.get(t[2])?]))
         .collect()
+}
+
+/// Up-facing surfaces are put at their level to this (mesh units) to find the deck,
+const DECK_STEP: f32 = 0.05;
+/// and what reaches higher than this over it is cut away.
+const DECK_ABOVE: f32 = 0.15;
+
+/// `mesh` without the triangles that rise above its deck: the level (along `up`, the world's up
+/// in the mesh's own space) with the most up-facing area. A dock's planks stay, and its beams
+/// and piles below them; its posts' tops and sides above the planks go. None: no deck found.
+pub fn deck_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let up = up.try_normalize()?;
+    let points: Vec<Vec3> = positions.iter().map(|p| Vec3::from(*p)).collect();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(i)) => i.iter().map(|&v| v as u32).collect(),
+        Some(Indices::U32(i)) => i.clone(),
+        None => (0..points.len() as u32).collect(),
+    };
+    let tris: Vec<[u32; 3]> = indices.chunks_exact(3).filter(|t| t.iter().all(|&v| (v as usize) < points.len())).map(|t| [t[0], t[1], t[2]]).collect();
+    let corner = |t: &[u32; 3], k: usize| points[t[k] as usize];
+    let mut levels: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
+    for t in &tris {
+        let n = (corner(t, 1) - corner(t, 0)).cross(corner(t, 2) - corner(t, 0));
+        let area = n.length() * 0.5;
+        if area <= 0.0 || n.normalize().dot(up) < 0.9 {
+            continue;
+        }
+        let h = (corner(t, 0) + corner(t, 1) + corner(t, 2)).dot(up) / 3.0;
+        *levels.entry((h / DECK_STEP).round() as i64).or_default() += area;
+    }
+    let deck = levels.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?.0 as f32 * DECK_STEP;
+    let kept: Vec<u32> = tris.iter().filter(|t| (0..3).all(|k| corner(t, k).dot(up) <= deck + DECK_ABOVE)).flatten().copied().collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut out = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+    out.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
+    out.insert_indices(Indices::U32(kept));
+    Some(out)
 }
 
 /// World-space height (max y - min y) of a mesh.
@@ -247,6 +293,23 @@ mod tests {
         stamp_footprint(&mut mask, cols, rows, Vec2::ZERO, 1.0, [Vec2::new(0.0, 0.0), Vec2::new(9.0, 0.0), Vec2::new(0.0, 9.0)]);
         assert!(!mask[2 * cols + 2], "inside");
         assert!(mask[8 * cols + 8], "outside the hypotenuse");
+    }
+
+    #[test]
+    fn a_deck_keeps_its_planks_and_loses_its_posts() {
+        // Z up (as the docks' models): a 4 x 4 deck at z 0.1, a post's top at 0.8 and a wall up
+        // its side, a beam below at -0.5.
+        let quad = |z: f32, x0: f32, x1: f32, y0: f32, y1: f32| [[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y0, z], [x1, y1, z], [x0, y1, z]];
+        let mut p: Vec<[f32; 3]> = Vec::new();
+        p.extend(quad(0.1, -2.0, 2.0, -2.0, 2.0));
+        p.extend(quad(0.8, 1.6, 1.8, 1.6, 1.8));
+        p.extend([[1.6, 1.6, 0.1], [1.8, 1.6, 0.1], [1.8, 1.6, 0.8]]);
+        p.extend(quad(-0.5, -2.0, 2.0, -0.2, 0.2));
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, p);
+        let deck = deck_only(&mesh, Vec3::Z).unwrap();
+        let Some(Indices::U32(kept)) = deck.indices() else { panic!() };
+        assert_eq!(kept.len(), 12, "the deck's two triangles and the beam's two: the post's top and side gone");
     }
 
     #[test]
