@@ -16,9 +16,11 @@ impl Plugin for PGMultiNavPlugin {
         app
         .add_message::<ConnectNavs>()
         .init_resource::<SeamTasks>()
+        .init_resource::<PieceTasks>()
         .add_observer(on_spawn_nav)
         .add_observer(on_despawn_nav)
         .add_systems(Update, (finish_seams.run_if(|t: Res<SeamTasks>| !t.0.is_empty()), connect_navs.run_if(on_message::<ConnectNavs>)).chain())
+        .add_systems(Update, finish_pieces.run_if(|t: Res<PieceTasks>| !t.0.is_empty()))
         ;
     }
 }
@@ -48,6 +50,51 @@ impl NavTriangles {
     }
 }
 
+/// Pieces (PGNavmesh::pieces) being worked out in the background: (navmesh, its pieces).
+#[derive(Resource, Default)]
+struct PieceTasks(Vec<(Entity, Task<bevy::platform::collections::HashMap<u32, u32>>)>);
+
+/// Each polygon's piece, from each polygon's neighbours: the polygons joined to each other by
+/// neighbours, one piece each (numbered from 0).
+pub fn pieces_of(neighbours: &[(u32, Vec<u32>)]) -> bevy::platform::collections::HashMap<u32, u32> {
+    let next: bevy::platform::collections::HashMap<u32, &Vec<u32>> = neighbours.iter().map(|(p, n)| (*p, n)).collect();
+    let mut piece = bevy::platform::collections::HashMap::with_capacity(neighbours.len());
+    let mut count = 0;
+    for (p, _) in neighbours {
+        if piece.contains_key(p) {
+            continue;
+        }
+        piece.insert(*p, count);
+        let mut stack = vec![*p];
+        while let Some(q) = stack.pop() {
+            for n in next.get(&q).into_iter().flat_map(|ns| ns.iter()) {
+                if next.contains_key(n) && !piece.contains_key(n) {
+                    piece.insert(*n, count);
+                    stack.push(*n);
+                }
+            }
+        }
+        count += 1;
+    }
+    piece
+}
+
+/// A navmesh's neighbours, for pieces_of.
+pub fn neighbours_of(nav: &PGNavmesh) -> Vec<(u32, Vec<u32>)> {
+    nav.polygons.iter().map(|(id, p)| (*id, p.neighbours.iter().copied().collect())).collect()
+}
+
+/// Pieces worked out: onto their navmeshes (if still there).
+fn finish_pieces(mut tasks: ResMut<PieceTasks>, mut navs: Query<&mut PGNavmesh>) {
+    tasks.0.retain_mut(|(nav, task)| {
+        let Some(pieces) = block_on(future::poll_once(task)) else { return true };
+        if let Ok(mut nav) = navs.get_mut(*nav) {
+            nav.pieces = pieces;
+        }
+        false
+    });
+}
+
 /// Seam matching running in the background: (new navmesh, neighbour, the pairs).
 #[derive(Resource, Default)]
 struct SeamTasks(Vec<(Entity, Entity, Task<Vec<(u32, u32)>>)>);
@@ -60,11 +107,14 @@ fn on_spawn_nav(
     mut commands: Commands,
     navs:      Query<(Entity, &PGNavmesh, Option<&NavTriangles>)>,
     mut tasks: ResMut<SeamTasks>,
+    mut piece_tasks: ResMut<PieceTasks>,
 ){
     let Ok((a_entity, a_nav, _)) = navs.get(trigger.entity) else {return};
     let a_tris = NavTriangles::of(a_nav);
     commands.entity(a_entity).insert(a_tris.clone());
     let pool = AsyncComputeTaskPool::get();
+    let neighbours = neighbours_of(a_nav);
+    piece_tasks.0.push((a_entity, pool.spawn(async move { pieces_of(&neighbours) })));
 
     for (entity, nav, tris) in navs.iter(){
 
@@ -433,7 +483,12 @@ pub fn multi_nav_path_points(
 
 
     // Scenario 0: same navmesh for start and end:
-    if start_data.0 == end_data.0 {
+    // (Of different pieces of it, a way over the others' water: path_multi_nav.)
+    let same_piece = match (start_data.1.piece(start_data.2.index), end_data.1.piece(end_data.2.index)) {
+        (Some(a), Some(b)) => a == b,
+        _ => true,
+    };
+    if start_data.0 == end_data.0 && same_piece {
         return start_data.1.path_between_polygons(
             start, 
             end, 
@@ -470,36 +525,55 @@ struct ConnectNavs {
 // Graph search for connections between navmesh A and navmesh B
 pub (crate) fn search_navs_path(
     start:       Entity,
+    start_poly:  u32,
     end:         Entity,
+    end_poly:    u32,
     navs:        &Query<(Entity, &PGNavmesh)>,
     agent_types: &Vec<PGNavmeshType>
 ) -> Option<Vec<(Entity, Vec<(u32, u32)>)>> {
-    if start == end { return Some(vec![(start, vec![])]); }
+    // The pieces of water (or land) on the way, each a navmesh and its piece there (None: its
+    // pieces aren't worked out yet, it's taken as one), and the crossings into each.
+    type Node = (Entity, Option<u32>);
+    let piece = |e: Entity, poly: u32| navs.get(e).ok().and_then(|(_, n)| n.piece(poly));
+    let (from, to): (Node, Node) = ((start, piece(start, start_poly)), (end, piece(end, end_poly)));
+    let at_end = |n: Node| n.0 == to.0 && (n.1.is_none() || to.1.is_none() || n.1 == to.1);
+    if at_end(from) {
+        return Some(vec![(start, vec![])]);
+    }
 
-    let mut visited: HashSet<Entity> = HashSet::new();
-    let mut queue:   VecDeque<(Entity, Vec<(Entity, Vec<(u32, u32)>)>)> = VecDeque::new();
+    let mut visited: HashSet<Node> = HashSet::new();
+    let mut queue:   VecDeque<(Node, Vec<(Entity, Vec<(u32, u32)>)>)> = VecDeque::new();
+    queue.push_back((from, vec![(start, vec![])]));
+    visited.insert(from);
 
-    queue.push_back((start, vec![(start, vec![])]));
-    visited.insert(start);
-
-    while let Some((current, path)) = queue.pop_front() {
-        let Ok((_nav_entity, nav)) = navs.get(current) else { continue };
-
+    while let Some((node, path)) = queue.pop_front() {
+        let Ok((_nav_entity, nav)) = navs.get(node.0) else { continue };
         if !agent_types.contains(&nav.typ){
             continue;
         }
-
+        // Its crossings, by the piece each leads into.
+        let mut onward: Vec<(Node, Vec<(u32, u32)>)> = Vec::new();
         for (neighbour, pairs) in &nav.conns {
-            if !visited.insert(*neighbour) { continue; }
-
+            let Ok((_, next)) = navs.get(*neighbour) else { continue };
+            for &(a, b) in pairs {
+                if node.1.is_some() && nav.piece(a).is_some_and(|p| Some(p) != node.1) {
+                    continue;
+                }
+                let key = (*neighbour, next.piece(b));
+                match onward.iter_mut().find(|(k, _)| *k == key) {
+                    Some((_, v)) => v.push((a, b)),
+                    None => onward.push((key, vec![(a, b)])),
+                }
+            }
+        }
+        for (key, pairs) in onward {
+            if !visited.insert(key) { continue; }
             let mut new_path = path.clone();
-            new_path.push((*neighbour, pairs.clone()));
-
-            if *neighbour == end {
+            new_path.push((key.0, pairs));
+            if at_end(key) {
                 return Some(new_path);
             }
-
-            queue.push_back((*neighbour, new_path));
+            queue.push_back((key, new_path));
         }
     }
 

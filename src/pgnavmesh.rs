@@ -29,6 +29,11 @@ pub struct PGNavmesh {
     pub typ:          PGNavmeshType,
      #[serde(skip)]
     pub conns:        HashMap<Entity, Vec<(u32, u32)>>,
+    /// Each polygon's piece: the polygons it's joined to by neighbours, on this navmesh (a fjord
+    /// whose only way out is over the next tile's water is a piece of its own). Worked out in the
+    /// background when the navmesh arrives (multi_nav::on_spawn_nav); empty till then.
+    #[serde(skip)]
+    pub pieces:       HashMap<u32, u32>,
     // pub aabb:         AABB,
     pub bvh:          BVH,
     pub name:         String
@@ -44,7 +49,8 @@ impl Default for PGNavmesh {
             name: "test".to_string(),
             // aabb: AABB::default(),
             bvh: BVH::empty(),
-            conns: HashMap::new()
+            conns: HashMap::new(),
+            pieces: HashMap::new(),
         }
     }
 }
@@ -186,6 +192,11 @@ impl PGNavmesh {
         let Some(start_polygon) = self.has_point(start).map(|p| p.0) else {return None};
         let Some(end_polygon) = self.has_point(end).map(|p| p.0) else {return None};
         return self.path_between_polygons(start, end, start_polygon.index, end_polygon.index, agent_radius);
+    }
+
+    /// The piece `poly` is in (`pieces`): None till they're worked out.
+    pub fn piece(&self, poly: u32) -> Option<u32> {
+        self.pieces.get(&poly).copied()
     }
 
     pub fn vertex(&self, id: &u32) -> &PGVertex {
@@ -715,10 +726,13 @@ impl PGNavmesh {
         /// one may be in water/land not connected to where the agent is (a lake, a fjord).
         const CROSSINGS_TRIED: usize = 6;
 
-        let _ = end_nav_entity;
-        let chain = search_navs_path(start_nav_entity, end_nav_entity, navs, agent_types)?;
         let start_poly = self.has_point(start)?.0.index;
         let end_poly = end_nav.has_point(end)?.0.index;
+        // Piece by piece (each navmesh's connected water), not navmesh by navmesh: the crossings
+        // tried are only those joining the pieces on the way. (By navmeshes, the crossings
+        // nearest the end were tried, on water of this tile not joined to where she was: out of
+        // the fjord at Nidaros there was no way, into it there was.)
+        let chain = search_navs_path(start_nav_entity, start_poly, end_nav_entity, end_poly, navs, agent_types)?;
 
         // Navmesh by navmesh along the chain: to a crossing into the next one (a pair of
         // polygons touching across the seam, centre to centre), then on from there.
