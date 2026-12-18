@@ -624,28 +624,67 @@ impl PGNavmesh {
 
     /// How far (XZ) a point is from the navmesh's extent (0 inside it): from the search tree's
     /// boxes, so it's cheap. None: no extent (an empty navmesh).
+    /// The XZ box round all of it, (min, max) (None: empty). Worked out from its boxes each time:
+    /// keep it, where it's asked often (it changes only when the navmesh does).
+    pub fn extent(&self) -> Option<(Vec2, Vec2)> {
+        self.bvh.extent()
+    }
+
     pub fn distance_to_extent(&self, p: &Vec2) -> Option<f32> {
         let (lo, hi) = self.bvh.extent()?;
         Some(p.distance(p.clamp(lo, hi)))
     }
 
     pub fn find_nearest_point_from_outside(&self, origin: &Vec2) -> Option<(Vec2, u32)> {
-        let mut best_point = None;
-        let mut best_dist_sq = f32::INFINITY;
-        let mut best_polygon_id = 0;
-        
-        for (&poly_id, polygon) in self.polygons.iter() {
+        self.find_nearest_point_within(origin, f32::INFINITY).map(|(p, id, _)| (p, id))
+    }
+
+    /// The point of the navmesh nearest `origin` (a little inside its polygon), if it's nearer
+    /// than `within_sq` (squared): (point, polygon, squared distance). Several navmeshes: pass the
+    /// best so far, and those further off cost next to nothing.
+    ///
+    /// The BVH's leaves nearest first: one further off than the best found can't hold a nearer
+    /// point (the nearest point lies in some leaf's box, and that box is no further than it). Was a
+    /// look at every polygon, ~150 ms for a few calls over the tiles loaded (Tracy).
+    pub fn find_nearest_point_within(&self, origin: &Vec2, within_sq: f32) -> Option<(Vec2, u32, f32)> {
+        let mut best: Option<(Vec2, u32)> = None;
+        let mut best_sq = within_sq;
+        let mut check = |poly_id: u32, polygon: &PGPolygon, best_sq: &mut f32| {
             let (exact, closest) = polygon.closest_point(origin, &self);
             let dist_sq = exact.distance_squared(*origin);
-            
-            if dist_sq < best_dist_sq {
-                best_dist_sq = dist_sq;
-                best_point = Some(closest);
-                best_polygon_id = poly_id;
+            if dist_sq < *best_sq {
+                *best_sq = dist_sq;
+                best = Some((closest, poly_id));
+            }
+        };
+        let mut leaves: Vec<(f32, &Vec<u32>)> = self
+            .bvh
+            .data
+            .iter()
+            .filter_map(|node| match &node.typ {
+                BHVType::Leaf(ids) => Some((aabb_distance_sq(&node.aabb, origin), ids)),
+                BHVType::Branch(_) => None,
+            })
+            .collect();
+        if leaves.is_empty() {
+            // (No BVH: every polygon.)
+            for (&poly_id, polygon) in self.polygons.iter() {
+                check(poly_id, polygon, &mut best_sq);
+            }
+        } else {
+            leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (leaf_sq, ids) in leaves {
+                if leaf_sq >= best_sq {
+                    break;
+                }
+                for id in ids {
+                    if let Some(polygon) = self.polygons.get(id) {
+                        check(*id, polygon, &mut best_sq);
+                    }
+                }
             }
         }
-        
-        best_point.map(|p| (p, best_polygon_id))
+        best.map(|(p, id)| (p, id, best_sq))
     }
 
     pub fn find_nearest_point_from(&self, origin: &Vec2, target: &Vec2) -> Option<(Vec2, u32)> {
@@ -865,4 +904,11 @@ pub (crate) fn closest_point_on_triangle_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) 
     if d_ab < d_bc && d_ab < d_ca { closest_ab }
     else if d_bc < d_ca { closest_bc }
     else { closest_ca }
+}
+
+/// Squared distance from `p` to the box (0 inside it).
+fn aabb_distance_sq(aabb: &AABB, p: &Vec2) -> f32 {
+    let dx = (aabb.min_x - p.x).max(0.0).max(p.x - aabb.max_x);
+    let dz = (aabb.min_z - p.y).max(0.0).max(p.y - aabb.max_z);
+    dx * dx + dz * dz
 }
