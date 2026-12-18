@@ -104,6 +104,7 @@ impl PGNavmesh {
 
         // 3. The BVH still contains the polygon.
         self.bvh.remove_polygon(id);
+        self.triangles = None;
         true
     }
 
@@ -116,6 +117,7 @@ impl PGNavmesh {
         }
         vertex.loc = loc;
         let polygons = vertex.polygons.clone();
+        self.triangles = None;
 
         for polygon_id in polygons {
             let Some(polygon) = self.polygons.get(&polygon_id) else { continue };

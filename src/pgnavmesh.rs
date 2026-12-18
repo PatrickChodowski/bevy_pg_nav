@@ -35,6 +35,10 @@ pub struct PGNavmesh {
     /// background when the navmesh arrives (multi_nav::on_spawn_nav); empty till then.
     #[serde(skip)]
     pub pieces:       HashMap<u32, u32>,
+    /// Its triangles for the seam matching, made by the asset loader (off the main thread) so
+    /// on_spawn_nav needn't; None for navmeshes made in code (on_spawn_nav makes them then).
+    #[serde(skip)]
+    pub(crate) triangles: Option<crate::multi_nav::NavTriangles>,
     // pub aabb:         AABB,
     pub bvh:          BVH,
     pub name:         String
@@ -52,6 +56,7 @@ impl Default for PGNavmesh {
             bvh: BVH::empty(),
             conns: HashMap::new(),
             pieces: HashMap::new(),
+            triangles: None,
         }
     }
 }
@@ -687,6 +692,17 @@ impl PGNavmesh {
             vertex.loc += by;
         }
         self.bvh.translate(by.xz());
+        if let Some(triangles) = &mut self.triangles {
+            triangles.translate(by);
+        }
+    }
+
+    /// What on_spawn_nav works out for a navmesh arriving (its triangles, its pieces), done
+    /// here instead, by the asset loader: ~10 ms on the main thread for a map tile, ~30 for the
+    /// biggest (Tracy: a hitch each time the ship sailed into new tiles).
+    pub(crate) fn prepare_for_spawn(&mut self) {
+        self.triangles = Some(crate::multi_nav::NavTriangles::of(self));
+        self.pieces = crate::multi_nav::pieces_of(&crate::multi_nav::neighbours_of(self));
     }
 
     /// Where this navmesh is saved in the default map folder, `./assets/game_map`.

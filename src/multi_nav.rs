@@ -27,7 +27,7 @@ impl Plugin for PGMultiNavPlugin {
 
 /// A navmesh's triangles (polygon id, its corners) and their XZ extent, made once when it
 /// arrives, shared with the seam tasks (no copy of the navmesh).
-#[derive(Component, Clone)]
+#[derive(Component, Clone, Debug)]
 pub struct NavTriangles {
     tris:   Arc<Vec<(u32, [Vec3; 3])>>,
     lo:     Vec2,
@@ -41,6 +41,17 @@ impl NavTriangles {
             (lo.min(t[0].xz()).min(t[1].xz()).min(t[2].xz()), hi.max(t[0].xz()).max(t[1].xz()).max(t[2].xz()))
         });
         Self { tris: Arc::new(tris), lo, hi }
+    }
+
+    /// Moved with its navmesh (PGNavmesh::translate).
+    pub(crate) fn translate(&mut self, by: Vec3) {
+        for (_, corners) in Arc::make_mut(&mut self.tris).iter_mut() {
+            for c in corners.iter_mut() {
+                *c += by;
+            }
+        }
+        self.lo += by.xz();
+        self.hi += by.xz();
     }
 
     /// Whether two navmeshes' extents come within the seam gap of each other.
@@ -117,11 +128,14 @@ fn on_spawn_nav(
     mut piece_tasks: ResMut<PieceTasks>,
 ){
     let Ok((a_entity, a_nav, _)) = navs.get(trigger.entity) else {return};
-    let a_tris = NavTriangles::of(a_nav);
+    // (Loaded from a file: both made by the loader. Made in code: here.)
+    let a_tris = a_nav.triangles.clone().unwrap_or_else(|| NavTriangles::of(a_nav));
     commands.entity(a_entity).insert(a_tris.clone());
     let pool = AsyncComputeTaskPool::get();
-    let neighbours = neighbours_of(a_nav);
-    piece_tasks.0.push((a_entity, pool.spawn(async move { pieces_of(&neighbours) })));
+    if a_nav.pieces.is_empty() {
+        let neighbours = neighbours_of(a_nav);
+        piece_tasks.0.push((a_entity, pool.spawn(async move { pieces_of(&neighbours) })));
+    }
 
     for (entity, nav, tris) in navs.iter(){
 
@@ -134,7 +148,7 @@ fn on_spawn_nav(
             Some(t) => t.clone(),
             None => {
                 // (Arrived this same frame: its own observer adds them; made here as well.)
-                let t = NavTriangles::of(nav);
+                let t = nav.triangles.clone().unwrap_or_else(|| NavTriangles::of(nav));
                 commands.entity(entity).insert(t.clone());
                 t
             }
@@ -763,3 +777,37 @@ mod pair_tests {
 
 
 
+
+
+#[cfg(test)]
+mod loader_prepare_tests {
+    use super::*;
+
+    /// What the loader prepares (triangles, pieces) is what on_spawn_nav worked out itself, also
+    /// after the map's offset moved it (skipped without the game's maps).
+    #[test]
+    fn prepared_matches_made_at_spawn() {
+        let path = "../doomhalla/assets/game_map/north_europe_11_9/navmesh/north_europe_11_9_water.nav.json";
+        let Ok(text) = std::fs::read_to_string(path) else { return };
+        let mut nav: PGNavmesh = serde_json::from_str(&text).unwrap();
+        nav.prepare_for_spawn();
+        nav.translate(Vec3::new(120.0, 0.0, -40.0));
+        let prepared = nav.triangles.clone().unwrap();
+        let made = NavTriangles::of(&nav);
+        assert_eq!(prepared.lo, made.lo);
+        assert_eq!(prepared.hi, made.hi);
+        let mut a: Vec<_> = prepared.tris.iter().cloned().collect();
+        let mut b: Vec<_> = made.tris.iter().cloned().collect();
+        a.sort_by_key(|t| t.0);
+        b.sort_by_key(|t| t.0);
+        assert_eq!(a.len(), b.len());
+        for (x, y) in a.iter().zip(&b) {
+            assert_eq!(x.0, y.0);
+            for (p, q) in x.1.iter().zip(&y.1) {
+                assert!(p.distance(*q) < 1e-3, "{p} vs {q}");
+            }
+        }
+        assert_eq!(nav.pieces, pieces_of(&neighbours_of(&nav)));
+        assert!(!nav.pieces.is_empty());
+    }
+}
