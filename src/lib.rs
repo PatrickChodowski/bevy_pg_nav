@@ -1,4 +1,5 @@
 mod pathfinding;
+mod corridor;
 mod pgnavmesh;
 mod plugin;
 mod recast_convert;

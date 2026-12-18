@@ -21,9 +21,12 @@ const PRECISION: f32 = 1000.0;     // Root hashing grid: 1 / PRECISION = 1 mm
 
 /// A point closer than this to a line counts as lying on it. World units.
 const SIDE_TOLERANCE: f32 = 1e-3;
-/// Two points closer than this are the same point. Squared world units (1 mm).
-const POINT_EPS_SQ: f32 = 1e-6;
-/// Successor intervals shorter than this are dropped. Squared world units (1 cm).
+/// Successor intervals shorter than this are dropped, and points closer than this are the same
+/// point (an edge cut this near its corner isn't cut, an interval ending this near a corner ends
+/// at it). Squared world units (1 cm). (Dropped at 1 cm but the same point only at 1 mm, a line
+/// of sight passing 4 mm from a shore's corner cut the edge there, the sliver was dropped, and
+/// the rest, not quite at the corner, couldn't turn round it: no way up a narrow river, its
+/// triangles shore to shore, from some points.)
 const MIN_INTERVAL_SQ: f32 = 1e-4;
 /// Slack on the intersection time `t`, which is relative to segment length.
 const T_EPS: f32 = 1e-4;
@@ -377,8 +380,8 @@ impl PathFinder {
                         (node.root, node.interval.0),
                         (start_point, end_point),
                     ) {
-                        if intersect.distance_squared(start_point) > 1.0e-6
-                            && intersect.distance_squared(end_point) > 1.0e-6
+                        if intersect.distance_squared(start_point) > MIN_INTERVAL_SQ
+                            && intersect.distance_squared(end_point) > MIN_INTERVAL_SQ
                         {
                             successors.push(Successor {
                                 interval: (start_point, intersect),
@@ -388,7 +391,7 @@ impl PathFinder {
                             start_point = intersect;
                         } else {
                         }
-                        if intersect.distance_squared(end_point) > 1.0e-6 {
+                        if intersect.distance_squared(end_point) > MIN_INTERVAL_SQ {
                             typ = SuccessorType::Observable;
                         }
                     }
@@ -415,7 +418,7 @@ impl PathFinder {
 
             if end_root_int1_side == EdgeSide::Left {
                 if let Some(intersect) = line_intersect_segment((node.root, node.interval.1), (start_point, end_point)){
-                    if intersect.distance_squared(end_point) > 1.0e-6 {
+                    if intersect.distance_squared(end_point) > MIN_INTERVAL_SQ {
                         end_intersection_p = Some(intersect);
                     } else {}
                     found_intersection = true;
@@ -496,10 +499,10 @@ impl PathFinder {
 
                     let root: Vec2 = match successor.typ {
                         SuccessorType::RightNonObservable => {
-                            if successor.interval.0.distance_squared(start_loc) > POINT_EPS_SQ {
+                            if successor.interval.0.distance_squared(start_loc) > MIN_INTERVAL_SQ {
                                 continue;
                             }
-                            let at_corner = right_vertex.xz().distance_squared(node.interval.0) < POINT_EPS_SQ;
+                            let at_corner = right_vertex.xz().distance_squared(node.interval.0) < MIN_INTERVAL_SQ;
                             if right_vertex.is_corner() && at_corner {
                                 node.interval.0
                             } else {
@@ -508,10 +511,10 @@ impl PathFinder {
                         }
                         SuccessorType::Observable => node.root,
                         SuccessorType::LeftNonObservable => {
-                            if successor.interval.1.distance_squared(end_loc) > POINT_EPS_SQ {
+                            if successor.interval.1.distance_squared(end_loc) > MIN_INTERVAL_SQ {
                                 continue;
                             }
-                            let at_corner = left_vertex.xz().distance_squared(node.interval.1) < POINT_EPS_SQ;
+                            let at_corner = left_vertex.xz().distance_squared(node.interval.1) < MIN_INTERVAL_SQ;
                             if left_vertex.is_corner() && at_corner {
                                 node.interval.1
                             } else {

@@ -81,7 +81,14 @@ pub fn pieces_of(neighbours: &[(u32, Vec<u32>)]) -> bevy::platform::collections:
 
 /// A navmesh's neighbours, for pieces_of.
 pub fn neighbours_of(nav: &PGNavmesh) -> Vec<(u32, Vec<u32>)> {
-    nav.polygons.iter().map(|(id, p)| (*id, p.neighbours.iter().copied().collect())).collect()
+    // Over an edge only: a polygon's `neighbours` include those touching it at a corner, and a
+    // way doesn't go through a corner (water pinched to a point by a shore is two pieces).
+    nav.polygons.iter().map(|(id, p)| {
+        let across = p.neighbours.iter().copied().filter(|n| {
+            nav.polygons.get(n).is_some_and(|q| q.vertices.iter().filter(|v| p.vertices.contains(v)).count() >= 2)
+        }).collect();
+        (*id, across)
+    }).collect()
 }
 
 /// Pieces worked out: onto their navmeshes (if still there).

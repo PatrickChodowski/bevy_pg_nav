@@ -6,6 +6,7 @@ use bevy_pg_core::prelude::AABB;
 use crate::bvh::{BVH, BHVType, BVHNode, aabb_intersects_triangle};
 use crate::pathfinding::{Path, SearchStep, PathFinder, DEBUG};
 use crate::multi_nav::search_navs_path;
+use crate::corridor::corridor_path;
 use crate::types::{PGPolygon, PGVertex};
 use std::cell::RefCell;
 thread_local! {
@@ -165,17 +166,16 @@ impl PGNavmesh {
                     let offset_path = path.offset_inward_on(*start, agent_radius, |p| self.has_point(&p).is_some());
                     Some((offset_path, start_polygon_id, end_polygon_id))
                 }
-                SearchStep::NotFound => {
+                // None found (or none within its budget): the polygons' way, pulled tight
+                // (corridor.rs). The search misses some ways, and a long winding river's takes
+                // more than the budget.
+                SearchStep::NotFound | SearchStep::Aborted => {
                     if DEBUG {
-                        info!(" [Debug] not found");
+                        info!(" [Debug] not found by the search: by the corridor");
                     }
-                    None
-                }
-                SearchStep::Aborted => {
-                    if DEBUG {
-                        info!(" [Debug] Reached pathfinding limit");
-                    }
-                    None
+                    let path = corridor_path(self, *start, *end, start_polygon_id, end_polygon_id)?;
+                    let offset_path = path.offset_inward_on(*start, agent_radius, |p| self.has_point(&p).is_some());
+                    Some((offset_path, start_polygon_id, end_polygon_id))
                 }
                 SearchStep::Continue => None, // run() never returns this
             }
@@ -754,9 +754,10 @@ impl PGNavmesh {
             }).collect();
             crossings.sort_by(|x, y| x.4.total_cmp(&y.4));
 
-            let (a, b, pa, pb, mut leg) = crossings.into_iter().take(CROSSINGS_TRIED).find_map(|(a, b, pa, pb, _)| {
+            let found = crossings.into_iter().take(CROSSINGS_TRIED).find_map(|(a, b, pa, pb, _)| {
                 nav.path_between_polygons(&from, &pa, from_poly, a, agent_radius).map(|leg| (a, b, pa, pb, leg.0))
-            })?;
+            });
+            let (a, b, pa, pb, mut leg) = found?;
             let _ = a;
             way.add(&mut leg);
             way.length += pa.distance(pb);
