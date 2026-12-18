@@ -3,7 +3,7 @@ use bevy::platform::collections::{HashSet, HashMap};
 use serde::{Deserialize, Serialize};
 use bevy_pg_core::prelude::AABB;
 
-use crate::bvh::{BVH, BHVType, BVHNode, aabb_intersects_triangle};
+use crate::bvh::BVH;
 use crate::pathfinding::{Path, SearchStep, PathFinder, DEBUG};
 use crate::multi_nav::search_navs_path;
 use crate::corridor::corridor_path;
@@ -65,24 +65,12 @@ impl PGNavmesh {
     // }
 
     pub fn ray_intersection(&self, origin: &Vec3, direction: &Vec3) -> Option<(&PGPolygon, Vec3)> {
-        let loc = origin.xz();
-        for node in self.bvh.data.iter(){
-            if node.aabb.has_point(loc){
-                match &node.typ {
-                    BHVType::Leaf(polygons) => {
-                        for polygon_id in polygons.iter(){
-                            let polygon = self.polygon(polygon_id);
-                                if let Some(world_pos) = polygon.ray_intersection(&origin, &direction, &self) {
-                                    return Some((polygon, world_pos));
-                                }
-
-                        }
-                    }
-                    BHVType::Branch(_aabbs) => {}
-                }
-            }
-        };
-        return None;
+        self.bvh.find_at(origin.xz(), |polygons| {
+            polygons.iter().find_map(|polygon_id| {
+                let polygon = self.polygon(polygon_id);
+                polygon.ray_intersection(origin, direction, self).map(|world_pos| (polygon, world_pos))
+            })
+        })
     }
 
     pub fn has_point(&self, loc: &Vec2) -> Option<(&PGPolygon, Vec3)> {
@@ -208,47 +196,25 @@ impl PGNavmesh {
     }
 
     pub (crate) fn bake(&mut self) {
-        let mut bvh = BVH::empty();
-        const LAYER_NODE_COUNT: usize = 16;
-
-        let mut navmesh_aabb = AABB::new_min_max(); 
-        for (_vertex_id, vertex) in self.vertices.iter(){
-
-            if vertex.loc.x < navmesh_aabb.min_x {
-                navmesh_aabb.min_x = vertex.loc.x
-            }
-            if vertex.loc.z < navmesh_aabb.min_z {
-                navmesh_aabb.min_z = vertex.loc.z
-            }
-            if vertex.loc.x > navmesh_aabb.max_x {
-                navmesh_aabb.max_x = vertex.loc.x
-            }
-            if vertex.loc.z > navmesh_aabb.max_z {
-                navmesh_aabb.max_z = vertex.loc.z
-            }
+        let mut navmesh_aabb = AABB::new_min_max();
+        for vertex in self.vertices.values() {
+            navmesh_aabb.min_x = navmesh_aabb.min_x.min(vertex.loc.x);
+            navmesh_aabb.min_z = navmesh_aabb.min_z.min(vertex.loc.z);
+            navmesh_aabb.max_x = navmesh_aabb.max_x.max(vertex.loc.x);
+            navmesh_aabb.max_z = navmesh_aabb.max_z.max(vertex.loc.z);
         }
+        let triangles: Vec<(u32, [Vec2; 3])> = self.polygons.iter().map(|(id, polygon)| (*id, polygon.locs_2d(self))).collect();
+        self.bvh = BVH::build(&triangles, navmesh_aabb);
+    }
 
-        let mut id: u32 = 0;
-        let small_aabbs = navmesh_aabb.split(LAYER_NODE_COUNT);
-        let mut nodes: Vec<BVHNode> = Vec::new();
-
-        for aabb in small_aabbs.iter(){
-            let mut node_polygons: Vec<u32> = Vec::new();
-            for (polygon_id, polygon) in self.polygons.iter(){
-                let [a,b,c] = polygon.locs_2d(self);
-                if aabb_intersects_triangle(aabb, a,b,c){
-                    node_polygons.push(*polygon_id);
-                }
-            }
-
-            // info!("ID: {} polygon count: {}", id, node_polygons.len());
-
-            let node = BVHNode{id: id, aabb: *aabb, typ: BHVType::Leaf(node_polygons)};
-            nodes.push(node);
-            id += 1;
+    /// Bakes the search tree again if it's the old flat grid (navmeshes saved before the tree):
+    /// true if it did.
+    pub fn upgrade_bvh(&mut self) -> bool {
+        if self.bvh.is_tree() || self.polygons.len() <= 16 {
+            return false;
         }
-        bvh.data = nodes;
-        self.bvh = bvh;
+        self.bake();
+        true
     }
 
     /// Ground-plane (XZ) area of a polygon.
@@ -657,31 +623,21 @@ impl PGNavmesh {
                 best = Some((closest, poly_id));
             }
         };
-        let mut leaves: Vec<(f32, &Vec<u32>)> = self
-            .bvh
-            .data
-            .iter()
-            .filter_map(|node| match &node.typ {
-                BHVType::Leaf(ids) => Some((aabb_distance_sq(&node.aabb, origin), ids)),
-                BHVType::Branch(_) => None,
-            })
-            .collect();
-        if leaves.is_empty() {
+        let any_leaf = self.bvh.nearest_first(*origin, |ids, leaf_sq| {
+            if leaf_sq >= best_sq {
+                return false;
+            }
+            for id in ids {
+                if let Some(polygon) = self.polygons.get(id) {
+                    check(*id, polygon, &mut best_sq);
+                }
+            }
+            true
+        });
+        if !any_leaf {
             // (No BVH: every polygon.)
             for (&poly_id, polygon) in self.polygons.iter() {
                 check(poly_id, polygon, &mut best_sq);
-            }
-        } else {
-            leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
-            for (leaf_sq, ids) in leaves {
-                if leaf_sq >= best_sq {
-                    break;
-                }
-                for id in ids {
-                    if let Some(polygon) = self.polygons.get(id) {
-                        check(*id, polygon, &mut best_sq);
-                    }
-                }
             }
         }
         best.map(|(p, id)| (p, id, best_sq))
@@ -904,11 +860,4 @@ pub (crate) fn closest_point_on_triangle_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) 
     if d_ab < d_bc && d_ab < d_ca { closest_ab }
     else if d_bc < d_ca { closest_bc }
     else { closest_ca }
-}
-
-/// Squared distance from `p` to the box (0 inside it).
-fn aabb_distance_sq(aabb: &AABB, p: &Vec2) -> f32 {
-    let dx = (aabb.min_x - p.x).max(0.0).max(p.x - aabb.max_x);
-    let dz = (aabb.min_z - p.y).max(0.0).max(p.y - aabb.max_z);
-    dx * dx + dz * dz
 }

@@ -35,7 +35,8 @@ pub struct NavResources {
 impl Plugin for PGNavPlugin {
     fn build(&self, app: &mut App) {
         app
-        .init_asset::<PGNavmesh>();
+        .init_asset::<PGNavmesh>()
+        .register_asset_loader(NavmeshLoader);
 
         if !app.is_plugin_added::<PhysicsSchedulePlugin>() {
             app.add_plugins(PhysicsPlugins::default());
@@ -44,7 +45,6 @@ impl Plugin for PGNavPlugin {
         app.add_plugins((
             NavmeshPlugins::default(),
             AvianBackendPlugin::default(),
-            JsonAssetPlugin::<PGNavmesh>::new(&["nav.json"]),
             JsonAssetPlugin::<NavOverrides>::new(&["overrides.json"]),
             PGTerrainNavPlugin,
             PGWaterNavPlugin,
@@ -382,3 +382,32 @@ fn on_spawn_navmesh(
 //         }
 //     }
 // }
+
+
+/// Loads a `.nav.json`. A navmesh saved with the old flat search grid gets its tree baked here,
+/// on the loading thread (15-70 ms a map tile), so the saved maps needn't be rewritten.
+#[derive(TypePath)]
+struct NavmeshLoader;
+
+impl bevy::asset::AssetLoader for NavmeshLoader {
+    type Asset = PGNavmesh;
+    type Settings = ();
+    type Error = std::io::Error;
+
+    async fn load(
+        &self,
+        reader: &mut dyn bevy::asset::io::Reader,
+        _settings: &(),
+        _load_context: &mut bevy::asset::LoadContext<'_>,
+    ) -> Result<PGNavmesh, Self::Error> {
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await?;
+        let mut navmesh: PGNavmesh = serde_json::from_slice(&bytes)?;
+        navmesh.upgrade_bvh();
+        Ok(navmesh)
+    }
+
+    fn extensions(&self) -> &[&str] {
+        &["nav.json"]
+    }
+}
