@@ -1,18 +1,16 @@
 use bevy::log::info;
 use bevy::prelude::{Vec2, Reflect};
-use bevy::platform::collections::{HashSet, HashMap};
+use bevy::platform::collections::HashMap;
 use bevy::platform::collections::hash_map::Entry;
 use serde::{Serialize, Deserialize};
 use smallvec::SmallVec;
 use std::{
     cmp::Ordering,
-    fmt::Debug,
-    sync::Arc
+    fmt::Debug
 };
-use std::fmt;
 use std::collections::BinaryHeap;
 
-use crate::types::{PGPolygon, PGVertex};
+use crate::types::PGVertex;
 use crate::pgnavmesh::PGNavmesh;
 
 pub(crate) const DEBUG: bool = false;
@@ -29,7 +27,7 @@ const SIDE_TOLERANCE: f32 = 1e-3;
 /// triangles shore to shore, from some points.)
 const MIN_INTERVAL_SQ: f32 = 1e-4;
 /// Slack on the intersection time `t`, which is relative to segment length.
-const T_EPS: f32 = 1e-4;
+// const T_EPS: f32 = 1e-4;
 
 #[derive(Debug, PartialEq, Clone, Reflect, Serialize, Deserialize)]
 pub struct Path {

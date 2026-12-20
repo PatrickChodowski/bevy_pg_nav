@@ -1,33 +1,10 @@
 use bevy::platform::collections::{HashSet, HashMap};
-use rerecast::{PolygonNavmesh, DetailNavmesh};
+use rerecast::PolygonNavmesh;
 use bevy_rerecast::Navmesh;
 use bevy::prelude::{info, default};
 
 use crate::types::{PGPolygon, PGVertex};
 use crate::pgnavmesh::{PGNavmesh, PGNavmeshType};
-
-trait RecastPolyMeshDetailExt {
-    fn common_vertices(&self) -> HashMap<u32, Vec<u32>>;
-}
-
-impl RecastPolyMeshDetailExt for DetailNavmesh {
-    fn common_vertices(&self) -> HashMap<u32, Vec<u32>> {
-        self.vertices
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                (
-                    i as u32,
-                    self.vertices
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i2, v2)| (v == v2).then_some(i2 as u32))
-                        .collect(),
-                )
-            })
-            .collect()
-    }
-}
 
 pub(crate) fn convert_rerecast(
     renav: &Navmesh,

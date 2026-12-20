@@ -176,7 +176,6 @@ fn wait_for_colliders(
 fn generate_terrain_navmesh_on_colliders_ready(
     _trigger:       On<NavSourcesReady>,
     mut generator:  NavmeshGenerator,
-    mut commands:   Commands,
     mut navgendata: ResMut<NavmeshGenerationData>,
     navstatics:     Query<(Entity, &NavStatic), With<Collider>>,
     ceilings:       Query<Entity, With<UnderwaterCeiling>>,
@@ -210,7 +209,6 @@ fn generate_terrain_navmesh_on_colliders_ready(
     }
 
     let navmesh = generator.generate(settings);
-    // commands.spawn(DetailNavmeshGizmo::new(&navmesh));
     navgendata.add_handle(PGNavmeshType::Terrain, navmesh);
 }
 

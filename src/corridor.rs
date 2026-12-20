@@ -101,7 +101,7 @@ pub(crate) fn corridor_path(nav: &PGNavmesh, start: Vec2, end: Vec2, from: u32, 
     // The funnel: its apex, and its left and right sides by the edges they're on.
     let mut points: SmallVec<[Vec2; 10]> = SmallVec::new();
     let (mut apex, mut left, mut right) = (start, start, start);
-    let (mut apex_i, mut left_i, mut right_i) = (0, 0, 0);
+    let (mut left_i, mut right_i) = (0, 0);
     let mut i = 1;
     while i < portals.len() {
         let (pl, pr) = portals[i];
@@ -113,7 +113,7 @@ pub(crate) fn corridor_path(nav: &PGNavmesh, start: Vec2, end: Vec2, from: u32, 
             } else {
                 points.push(left);
                 apex = left;
-                apex_i = left_i;
+                let apex_i = left_i;
                 (left, right, left_i, right_i) = (apex, apex, apex_i, apex_i);
                 i = apex_i + 1;
                 continue;
@@ -126,7 +126,7 @@ pub(crate) fn corridor_path(nav: &PGNavmesh, start: Vec2, end: Vec2, from: u32, 
             } else {
                 points.push(right);
                 apex = right;
-                apex_i = right_i;
+                let apex_i = right_i;
                 (left, right, left_i, right_i) = (apex, apex, apex_i, apex_i);
                 i = apex_i + 1;
                 continue;

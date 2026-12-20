@@ -58,19 +58,9 @@ impl PGPolygon {
         return [a,b,c];
     }
     
-    pub (crate) fn intersects(
-        &self, 
-        other: &PGPolygon, 
-        self_pgn: &PGNavmesh,
-        other_pgn: &PGNavmesh
-    ) -> bool {
-        let a = self.locs(self_pgn);
-        let b = other.locs(other_pgn);
-        sat_separated(&a, &b) == false
-    }
-
-    /// Like [`Self::intersects`], but also true for triangles up to `eps` apart: two navmeshes
-    /// built for neighbouring tiles meet along the seam only up to float rounding.
+    /// Whether the triangles overlap, or are up to `eps` apart: two navmeshes built for
+    /// neighbouring tiles meet along the seam only up to float rounding. (The tests' check.)
+    #[cfg(test)]
     pub (crate) fn touches(
         &self,
         other: &PGPolygon,
@@ -320,10 +310,6 @@ fn _line_segments_intersect(
     }
 }
 
-#[inline(always)]
-fn sat_separated(a: &[Vec3; 3], b: &[Vec3; 3]) -> bool {
-    sat_separated_by(a, b, 0.0)
-}
 
 /// Separated on some axis by more than `gap` (world units).
 pub(crate) fn sat_separated_by(a: &[Vec3; 3], b: &[Vec3; 3], gap: f32) -> bool {

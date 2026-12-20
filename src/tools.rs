@@ -46,7 +46,6 @@ impl From<Ray3d> for NavRay {
 #[derive(Default, Debug)]
 pub(crate) struct RayHit {
     pub(crate) distance: f32,
-    pub(crate) uv_coords: (f32, f32),
     pub(crate) position: Vec3,
 }
 
@@ -87,7 +86,6 @@ pub(crate) fn ray_triangle_intersection(
 
     Some(RayHit {
         distance: t,
-        uv_coords: (u, v),
         position: Vec3::from(hit_position)
     })
 }

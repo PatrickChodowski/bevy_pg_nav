@@ -1,6 +1,5 @@
 use bevy::prelude::*;
 use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology};
-use crate::bvh::BVH;
 
 use crate::pgnavmesh::PGNavmesh;
 

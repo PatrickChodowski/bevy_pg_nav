@@ -184,12 +184,6 @@ fn finish_seams(mut tasks: ResMut<SeamTasks>, navs: Query<(), With<PGNavmesh>>, 
 /// (the game's navmesh_seams test catches it).
 pub const SEAM_GAP: f32 = 1.5;
 
-/// XZ bounds of a navmesh triangle.
-fn triangle_bounds(poly: &PGPolygon, nav: &PGNavmesh) -> (Vec2, Vec2) {
-    let [a, b, c] = poly.locs(nav);
-    (a.xz().min(b.xz()).min(c.xz()), a.xz().max(b.xz()).max(c.xz()))
-}
-
 /// Pairs (polygon of `a`, polygon of `b`) whose triangles overlap or touch: where the two
 /// navmeshes connect. Only triangles in the strip where the navmeshes' bounds overlap can
 /// touch, and those are bucketed on a grid, so neighbouring map tiles with tens of thousands
