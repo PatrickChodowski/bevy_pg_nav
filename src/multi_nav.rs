@@ -688,8 +688,7 @@ mod pair_tests {
     fn a_boat_crosses_the_seam_west_of_bergen() {
         use bevy::ecs::system::RunSystemOnce;
         let load = |name: &str| -> Option<PGNavmesh> {
-            let path = format!("../doomhalla/assets/game_map/{name}/navmesh/{name}_water.nav.json");
-            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+            PGNavmesh::read_map("../doomhalla/assets/game_map", name, "water").ok()
         };
         let (Some(mut east), Some(mut west)) = (load("north_europe_11_9"), load("north_europe_10_9")) else { return };
         let mut world = World::new();
@@ -729,8 +728,7 @@ mod pair_tests {
     fn a_step_across_a_seam_lands_where_it_goes() {
         use bevy::ecs::system::RunSystemOnce;
         let load = |name: &str| -> Option<PGNavmesh> {
-            let path = format!("../doomhalla/assets/game_map/{name}/navmesh/{name}_water.nav.json");
-            serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+            PGNavmesh::read_map("../doomhalla/assets/game_map", name, "water").ok()
         };
         let (Some(mut a), Some(mut b)) = (load("north_europe_12_12"), load("north_europe_13_12")) else { return };
         let mut world = World::new();
@@ -781,9 +779,7 @@ mod loader_prepare_tests {
     /// after the map's offset moved it (skipped without the game's maps).
     #[test]
     fn prepared_matches_made_at_spawn() {
-        let path = "../doomhalla/assets/game_map/north_europe_11_9/navmesh/north_europe_11_9_water.nav.json";
-        let Ok(text) = std::fs::read_to_string(path) else { return };
-        let mut nav: PGNavmesh = serde_json::from_str(&text).unwrap();
+        let Ok(mut nav) = PGNavmesh::read_map("../doomhalla/assets/game_map", "north_europe_11_9", "water") else { return };
         nav.prepare_for_spawn();
         nav.translate(Vec3::new(120.0, 0.0, -40.0));
         let prepared = nav.triangles.clone().unwrap();

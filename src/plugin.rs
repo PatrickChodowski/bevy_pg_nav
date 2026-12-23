@@ -381,7 +381,7 @@ fn on_spawn_navmesh(
 // }
 
 
-/// Loads a `.nav.json`, on the loading thread: a navmesh saved with the old flat search grid
+/// Loads a `.nav.bin` (or an old `.nav.json`: file.rs), on the loading thread: a navmesh saved with the old flat search grid
 /// gets its tree baked here (15-70 ms a map tile; the saved maps needn't be rewritten), and
 /// what on_spawn_nav needs is made here too (prepare_for_spawn).
 #[derive(TypePath)]
@@ -400,13 +400,13 @@ impl bevy::asset::AssetLoader for NavmeshLoader {
     ) -> Result<PGNavmesh, Self::Error> {
         let mut bytes = Vec::new();
         reader.read_to_end(&mut bytes).await?;
-        let mut navmesh: PGNavmesh = serde_json::from_slice(&bytes)?;
+        let mut navmesh = PGNavmesh::from_bytes(&bytes)?;
         navmesh.upgrade_bvh();
         navmesh.prepare_for_spawn();
         Ok(navmesh)
     }
 
     fn extensions(&self) -> &[&str] {
-        &["nav.json"]
+        &["nav.bin", "nav.json"]
     }
 }

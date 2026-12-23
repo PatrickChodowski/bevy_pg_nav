@@ -297,9 +297,9 @@ mod tests {
         let mut checked = 0;
         for name in ["north_europe_11_9", "north_europe_11_8", "north_europe_17_16"] {
             for kind in ["terrain", "water"] {
-                let path = format!("../doomhalla/assets/game_map/{name}/navmesh/{name}_{kind}.nav.json");
-                let Ok(text) = std::fs::read_to_string(&path) else { continue };
-                let flat: PGNavmesh = serde_json::from_str(&text).unwrap();
+                let path = crate::file::nav_path("../doomhalla/assets/game_map", name, kind);
+                let Ok(text) = std::fs::read(crate::file::nav_json_path("../doomhalla/assets/game_map", name, kind)) else { continue };
+                let flat = PGNavmesh::from_bytes(&text).unwrap();
                 assert!(!flat.bvh.is_tree(), "{path}: saved before the tree");
                 let mut tree = flat.clone();
                 let t = std::time::Instant::now();

@@ -711,13 +711,9 @@ impl PGNavmesh {
     }
 
     /// Where this navmesh is saved in the map folder `root`:
-    /// `{root}/{name}/navmesh/{name}_{terrain|water}.nav.json`.
+    /// `{root}/{name}/navmesh/{name}_{terrain|water}.nav.bin` (file.rs).
     pub fn filename_in(&self, root: &str) -> String {
-        let kind = match self.typ {
-            PGNavmeshType::Terrain => "terrain",
-            PGNavmeshType::Water => "water",
-        };
-        format!("{0}/{1}/navmesh/{1}_{kind}.nav.json", root.trim_end_matches('/'), self.name)
+        crate::file::nav_path(root, &self.name, crate::file::kind_name(self.typ))
     }
 
     // TODO: implement
