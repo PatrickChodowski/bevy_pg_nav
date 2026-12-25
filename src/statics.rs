@@ -23,7 +23,8 @@
 //! ```
 //!
 //! `shape`: `"mesh"` (default, exact), `"hull"` (convex hull: faster, fills concave parts),
-//! `"box"` (bounding box), `"deck"` (the mesh up to its deck: a dock without its posts) or
+//! `"box"` (bounding box), `"deck"` (the mesh up to its deck: a dock without its posts),
+//! `"trunk"` (the mesh up to TRUNK_HEIGHT over its foot: a tree's trunk, not its crown) or
 //! `"none"` (ignored). `terrain` / `water` (default true): whether the
 //! object takes part in that navmesh. A rule also overrides the low-object skip.
 
@@ -49,6 +50,10 @@ pub enum NavShape {
     /// up-facing surface): a dock without its posts, so no one stands on a post (the water
     /// navmesh has the whole mesh, posts and all). See `deck_only`.
     Deck,
+    /// For the terrain navmesh, the mesh up to TRUNK_HEIGHT over its lowest point (`trunk_only`):
+    /// a tree's trunk, so people go round it, without its crown, where the bake found flat
+    /// tops to stand on 4-12 up (the southern trees, navcheck 2026-12-25).
+    Trunk,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -99,7 +104,7 @@ pub fn plan_object(name: &str, height: f32, min_height: f32, overrides: &NavOver
 pub fn collider_for(mesh: &Mesh, shape: NavShape) -> Option<Collider> {
     match shape {
         // (A deck's cut by `deck_only` first, which needs the object's up; uncut, the mesh.)
-        NavShape::Mesh | NavShape::Deck => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
+        NavShape::Mesh | NavShape::Deck | NavShape::Trunk => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
         NavShape::Hull => Collider::convex_hull_from_mesh(mesh),
         NavShape::Box => {
             let (min, max) = local_bounds(mesh)?;
@@ -159,6 +164,34 @@ const DECK_ABOVE: f32 = 0.15;
 /// `mesh` without the triangles that rise above its deck: the level (along `up`, the world's up
 /// in the mesh's own space) with the most up-facing area. A dock's planks stay, and its beams
 /// and piles below them; its posts' tops and sides above the planks go. None: no deck found.
+/// How high (world units) a `trunk` is kept over its foot: above a person's head.
+pub const TRUNK_HEIGHT: f32 = 2.5;
+
+/// The mesh's triangles wholly within TRUNK_HEIGHT of its lowest point along `up` (the world's
+/// up in the mesh's own space, its length the inverse of the object's scale): its trunk. None if
+/// nothing's left.
+pub fn trunk_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let along = up.length();
+    let up = up.try_normalize()?;
+    let points: Vec<Vec3> = positions.iter().map(|p| Vec3::from(*p)).collect();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(i)) => i.iter().map(|&v| v as u32).collect(),
+        Some(Indices::U32(i)) => i.clone(),
+        None => (0..points.len() as u32).collect(),
+    };
+    let foot = points.iter().map(|p| p.dot(up)).fold(f32::MAX, f32::min);
+    let top = foot + TRUNK_HEIGHT * along;
+    let kept: Vec<u32> = indices.chunks_exact(3).filter(|t| t.iter().all(|&v| points.get(v as usize).is_some_and(|p| p.dot(up) <= top))).flatten().copied().collect();
+    if kept.is_empty() {
+        return None;
+    }
+    let mut out = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+    out.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
+    out.insert_indices(Indices::U32(kept));
+    Some(out)
+}
+
 pub fn deck_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
     let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
     let up = up.try_normalize()?;
@@ -310,6 +343,20 @@ mod tests {
         let deck = deck_only(&mesh, Vec3::Z).unwrap();
         let Some(Indices::U32(kept)) = deck.indices() else { panic!() };
         assert_eq!(kept.len(), 12, "the deck's two triangles and the beam's two: the post's top and side gone");
+    }
+
+    #[test]
+    fn a_trunk_keeps_its_foot_and_loses_its_crown() {
+        // Z up, scale 2 (the world's up in the mesh's space: 0.5 long): a trunk wall from z 0 to
+        // 1 (2 in the world) and a flat crown at z 3 (6 in the world).
+        let mut p: Vec<[f32; 3]> = vec![[0.0, 0.0, 0.0], [0.3, 0.0, 0.0], [0.3, 0.0, 1.0]];
+        p.extend([[-2.0, -2.0, 3.0], [2.0, -2.0, 3.0], [2.0, 2.0, 3.0]]);
+        let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, p);
+        let trunk = trunk_only(&mesh, Vec3::Z * 0.5).unwrap();
+        let Some(Indices::U32(kept)) = trunk.indices() else { panic!() };
+        assert_eq!(kept, &vec![0, 1, 2], "the trunk only");
+        assert_eq!(serde_json::from_str::<NavShape>("\"trunk\"").unwrap(), NavShape::Trunk);
     }
 
     #[test]
