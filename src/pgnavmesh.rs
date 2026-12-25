@@ -200,7 +200,8 @@ impl PGNavmesh {
         return self.polygons.get(id).expect(&format!("expected polygon {}", id));
     }
 
-    pub (crate) fn bake(&mut self) {
+    /// Its bounds and lookup (BVH) from its polygons: after they change (islands_removal).
+    pub fn bake(&mut self) {
         let mut navmesh_aabb = AABB::new_min_max();
         for vertex in self.vertices.values() {
             navmesh_aabb.min_x = navmesh_aabb.min_x.min(vertex.loc.x);
@@ -233,10 +234,6 @@ impl PGNavmesh {
         twice.abs() * 0.5
     }
 
-    /// Drops small disconnected patches (slivers, rooftops). `tile` is the map's XZ rect: a
-    /// patch touching its edge may go on in the next map (an island cut by the seam is a
-    /// small patch here, but part of a big one), so it's only held to ISLAND_MIN_AREA, not to
-    /// the share of this map's largest patch.
     /// A flat four-sided navmesh, made in code (not baked from a scene): two triangles over
     /// `corners` (in order round it), ready to spawn. For a temporary place to walk on (two
     /// ships' decks lashed together, ...).
@@ -259,7 +256,7 @@ impl PGNavmesh {
     }
 
     /// (Wound as the converted navmeshes are: reversed.)
-    fn from_triangles(name: &str, points: &[Vec3], triangles: &[[u32; 3]], typ: PGNavmeshType) -> Self {
+    pub fn from_triangles(name: &str, points: &[Vec3], triangles: &[[u32; 3]], typ: PGNavmeshType) -> Self {
         let mut pgn = PGNavmesh { typ, name: name.to_string(), ..default() };
         for (i, loc) in points.iter().enumerate() {
             pgn.vertices.insert(i as u32, PGVertex { index: i as u32, loc: *loc, polygons: Vec::new() });
@@ -282,7 +279,76 @@ impl PGNavmesh {
         pgn
     }
 
-    pub(crate) fn islands_removal(&mut self, tile: Option<(Vec2, Vec2)>){
+    /// Drops roofs: a patch (polygons joined over their edges: a roof touches the ground at a
+    /// corner at most) no bigger than ROOF_MAX_AREA, standing ROOF_RISE over the terrain
+    /// (`ground`; half its vertices at least) and pitched (its faces ROOF_TILT or more off level,
+    /// by area). Not a level one: the docks are level, ~2.7 over the shore, joined to the land
+    /// at a corner (their steps between levels don't make them pitched). (Kept as land going on in the next map at a seam, or joined to the
+    /// ground at a corner, Ghent's roofs: doomhalla bugs 20261224-225045 and -225113.)
+    fn roofs_removal(&mut self, ground: &crate::ground::Ground) {
+        const ROOF_MAX_AREA: f32 = 250.0;
+        const ROOF_RISE: f32 = 2.0;
+        const ROOF_TILT_DEG: f32 = 15.0;
+        let pieces = crate::multi_nav::pieces_of(&crate::multi_nav::neighbours_of(self));
+        let mut by_piece: HashMap<u32, Vec<u32>> = HashMap::new();
+        for (id, piece) in pieces.iter() {
+            by_piece.entry(*piece).or_default().push(*id);
+        }
+        let mut gone: Vec<u32> = Vec::new();
+        for polygons in by_piece.values() {
+            let area: f32 = polygons.iter().map(|id| self.polygon_area(id)).sum();
+            if area > ROOF_MAX_AREA {
+                continue;
+            }
+            let locs: Vec<Vec3> = polygons.iter().flat_map(|id| self.polygon(id).vertices.iter())
+                .filter_map(|v| self.vertices.get(v)).map(|v| v.loc).collect();
+            let mut rises: Vec<f32> = locs.iter().filter_map(|l| ground.at(l.xz()).map(|g| l.y - g)).collect();
+            if rises.is_empty() {
+                continue;
+            }
+            rises.sort_by(f32::total_cmp);
+            // (Each face's tilt off level, weighted by its area.)
+            let (mut tilted, mut all) = (0.0, 0.0);
+            for id in polygons {
+                let [a, b, c] = self.polygon(id).locs(self);
+                let n = (b - a).cross(c - a);
+                let area = n.length() * 0.5;
+                if area > 0.0 {
+                    tilted += area * n.normalize().y.abs().clamp(0.0, 1.0).acos().to_degrees();
+                    all += area;
+                }
+            }
+            let tilt = if all > 0.0 { tilted / all } else { 0.0 };
+            if rises[rises.len() / 2] > ROOF_RISE && tilt > ROOF_TILT_DEG {
+                gone.extend(polygons.iter().copied());
+            }
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let gone_set: HashSet<u32> = gone.iter().copied().collect();
+        for id in &gone {
+            self.polygons.remove(id);
+        }
+        // Their vertices, unless the ground's too (at the corner it touches); and they're no
+        // one's neighbours any more.
+        let used: HashSet<u32> = self.polygons.values().flat_map(|p| p.vertices.iter().copied()).collect();
+        self.vertices.retain(|id, v| {
+            v.polygons.retain(|p| !gone_set.contains(p));
+            used.contains(id)
+        });
+        for polygon in self.polygons.values_mut() {
+            polygon.neighbours.retain(|n| !gone_set.contains(n));
+        }
+    }
+
+    /// Drops small disconnected patches (slivers, rooftops). `tile` is the map's XZ rect: a
+    /// patch touching its edge may go on in the next map (an island cut by the seam is a
+    /// small patch here, but part of a big one), so it's only held to ISLAND_MIN_AREA, not to
+    /// the share of this map's largest patch, unless it's a roof (see `ground`, the terrain's
+    /// height there: none for a water navmesh).
+    /// (Also run on navmeshes already baked, to drop what it drops now from them.)
+    pub fn islands_removal(&mut self, tile: Option<(Vec2, Vec2)>, ground: Option<&crate::ground::Ground>){
         let mut visited: HashSet<u32> = HashSet::new();
         let mut islands: Vec<Vec<u32>> = Vec::new();
 
@@ -358,6 +424,11 @@ impl PGNavmesh {
             self.vertices.remove(vertex_id);
         }
 
+        // Roofs last: a patch of ground joined to the rest only over a roof was kept with it,
+        // and stays (taken first, the roof took it along as a small island).
+        if let Some(ground) = ground {
+            self.roofs_removal(ground);
+        }
     }
 
     #[allow(unused)]
@@ -872,4 +943,60 @@ pub (crate) fn closest_point_on_triangle_2d(p: Vec2, a: Vec2, b: Vec2, c: Vec2) 
     if d_ab < d_bc && d_ab < d_ca { closest_ab }
     else if d_bc < d_ca { closest_bc }
     else { closest_ca }
+}
+
+#[cfg(test)]
+mod roof_tests {
+    use super::*;
+    use crate::ground::Ground;
+
+    /// Quads (corners, each (x, y, z), in order round it) as one navmesh; quads sharing a
+    /// corner point (the same position) share the vertex.
+    fn quads(qs: &[[Vec3; 4]]) -> PGNavmesh {
+        let mut points: Vec<Vec3> = Vec::new();
+        let mut tris = Vec::new();
+        let index = |p: Vec3, points: &mut Vec<Vec3>| -> u32 {
+            if let Some(i) = points.iter().position(|q| q.distance(p) < 1e-4) { return i as u32 }
+            points.push(p);
+            (points.len() - 1) as u32
+        };
+        for q in qs {
+            let [a, b, c, d] = q.map(|p| index(p, &mut points));
+            tris.extend([[c, b, a], [d, c, a]]);
+        }
+        PGNavmesh::from_triangles("t", &points, &tris, PGNavmeshType::Terrain)
+    }
+
+    /// A flat quad from (x0, z0) to (x1, z1) at height y; or pitched: y at z0, y + pitch at z1.
+    fn quad(x0: f32, z0: f32, x1: f32, z1: f32, y: f32, pitch: f32) -> [Vec3; 4] {
+        [Vec3::new(x0, y, z0), Vec3::new(x1, y, z0), Vec3::new(x1, y + pitch, z1), Vec3::new(x0, y + pitch, z1)]
+    }
+
+    /// Over terrain rising 0.2 a unit along z: a pitched patch 5 over it goes, at the tile's
+    /// edge (x = 0) and touching the ground at a corner alike; a flat one 3 over it (a dock)
+    /// stays, and one lying on the terrain (a ledge) at the edge. Without the terrain, all stay.
+    #[test]
+    fn roofs_go() {
+        let ground = Ground { lo: Vec2::ZERO, step: Vec2::splat(10.0), nx: 41, nz: 41, y: (0..41 * 41).map(|i| (i / 41) as f32 * 2.0).collect() };
+        let make = || quads(&[
+            quad(0.0, 0.0, 20.0, 20.0, 2.0, 0.0),     // the ground
+            quad(0.0, 24.0, 2.5, 26.5, 10.0, 1.5),    // a roof at the edge (terrain ~5)
+            quad(20.0, 20.0, 23.0, 23.0, 9.0, 1.5),   // a roof at the ground's corner (20, 20)
+            quad(5.0, 40.0, 10.0, 45.0, 11.0, 0.0),   // a dock (terrain ~8)
+            quad(0.0, 100.0, 2.5, 102.5, 20.3, 0.3),  // a ledge on the terrain (~20)
+        ]);
+        let tile = Some((Vec2::ZERO, Vec2::splat(400.0)));
+        let left = |nav: &PGNavmesh, x: f32, z: f32| nav.polygons.values().any(|p| p.locs(nav).iter().any(|l| (l.x - x).abs() < 0.01 && (l.z - z).abs() < 0.01));
+        let mut nav = make();
+        nav.islands_removal(tile, Some(&ground));
+        assert!(left(&nav, 20.0, 0.0), "the ground");
+        assert!(left(&nav, 20.0, 20.0), "the ground's corner the roof touched");
+        assert!(!left(&nav, 2.5, 26.5), "the roof at the edge");
+        assert!(!left(&nav, 23.0, 23.0), "the roof at the corner");
+        assert!(left(&nav, 10.0, 45.0), "the dock");
+        assert!(left(&nav, 2.5, 102.5), "the ledge");
+        let mut nav = make();
+        nav.islands_removal(tile, None);
+        assert!(left(&nav, 2.5, 26.5) && left(&nav, 23.0, 23.0), "the roofs, without the terrain");
+    }
 }

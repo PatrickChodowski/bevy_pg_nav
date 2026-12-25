@@ -77,6 +77,7 @@ fn prepare_terrain_colliders(
     navgendata.tile = Some((tile_min, tile_max));
     navgendata.height_range = (low, high);
     navgendata.neighbours = neighbours;
+    navgendata.ground = crate::ground::Ground::of_plane(mesh, terrain_transform.translation);
 
     // let trimesh = heightfield_collider
     //     .trimesh_builder()
