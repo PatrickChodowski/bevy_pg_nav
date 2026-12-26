@@ -139,18 +139,19 @@ impl PGNavmesh {
     /// are all on the ground (within CORNER_ON_GROUND), the ground's own height there; else (a
     /// deck, a floor, a bridge, a water navmesh, the ground not loaded) the polygon's.
     pub fn feet_height(&self, poly: &u32, p: Vec2, terrain: Option<&TerrainHeights>) -> f32 {
+        self.ground_height(poly, p, terrain).unwrap_or_else(|| self.polygon(poly).get_height(p, self))
+    }
+
+    /// The ground's height at `p`, if polygon `poly` lies on open ground (a terrain navmesh's,
+    /// all its corners on it); None on a deck, a floor, a bridge, water, or the ground not loaded.
+    pub fn ground_height(&self, poly: &u32, p: Vec2, terrain: Option<&TerrainHeights>) -> Option<f32> {
+        let terrain = terrain.filter(|_| self.typ == crate::pgnavmesh::PGNavmeshType::Terrain)?;
         let polygon = self.polygon(poly);
-        let on_poly = polygon.get_height(p, self);
-        let Some(terrain) = terrain.filter(|_| self.typ == crate::pgnavmesh::PGNavmeshType::Terrain) else { return on_poly };
         let on_ground = polygon.vertices.iter().all(|v| {
             let c = self.vertices[v].loc;
             terrain.at(c.xz()).is_some_and(|g| (c.y - g).abs() <= CORNER_ON_GROUND)
         });
-        if on_ground {
-            terrain.at(p).unwrap_or(on_poly)
-        } else {
-            on_poly
-        }
+        on_ground.then(|| terrain.at(p)).flatten()
     }
 }
 
