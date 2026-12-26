@@ -6,6 +6,9 @@ description = "PG (PatchGames) Navigation to be used with Bevy"
 license = "MIT OR Apache-2.0"
 
 [features]
+# Navmesh files written packed hard (zstd level 19, the C library): about 2x smaller than
+# ruzstd's fastest, its only level. For the bake (the editor); reading needs only ruzstd.
+zstd-best = ["dep:zstd"]
 
 
 [dependencies]
@@ -21,6 +24,7 @@ serde = "1.0"
 serde_json = "1.0"
 bincode = {version = "2.0.1", features = ["serde"]}
 ruzstd = "0.9.1"
+zstd = {version = "0.13", optional = true}
 libm = "0.2"
 bevy_common_assets = {version = "0.18.0", default-features = false, features = ["json"]}
 itertools = "0.13.0"

@@ -272,8 +272,48 @@ pub fn deck_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
     };
     let tris: Vec<[u32; 3]> = indices.chunks_exact(3).filter(|t| t.iter().all(|&v| (v as usize) < points.len())).map(|t| [t[0], t[1], t[2]]).collect();
     let corner = |t: &[u32; 3], k: usize| points[t[k] as usize];
+    let deck = deck_level(&points, &tris, up)?;
+    let kept: Vec<u32> = tris.iter().filter(|t| (0..3).all(|k| corner(t, k).dot(up) <= deck + DECK_ABOVE)).flatten().copied().collect();
+    cut_mesh(&points, kept)
+}
+
+/// Up-facing triangles further under a deck than this (mesh units) aren't walked on: deck_top.
+const DECK_BELOW: f32 = 0.4;
+
+/// What's walked on of a deck (`mesh` and `up` as deck_only's): its triangles facing up at its
+/// level, none higher than DECK_ABOVE over it or lower than DECK_BELOW under it (its planks, its
+/// steps). Not its beams' and piles' ends further down: ground::Surfaces took a pile's foot for
+/// planks, and a corner beside Lindisfarne's pier went down to it, 0.57 under water, where a
+/// crew landed (doomhalla bug report 20261226-190755). None: no deck found.
+pub fn deck_top(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let up = up.try_normalize()?;
+    let points: Vec<Vec3> = positions.iter().map(|p| Vec3::from(*p)).collect();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(i)) => i.iter().map(|&v| v as u32).collect(),
+        Some(Indices::U32(i)) => i.clone(),
+        None => (0..points.len() as u32).collect(),
+    };
+    let tris: Vec<[u32; 3]> = indices.chunks_exact(3).filter(|t| t.iter().all(|&v| (v as usize) < points.len())).map(|t| [t[0], t[1], t[2]]).collect();
+    let corner = |t: &[u32; 3], k: usize| points[t[k] as usize];
+    let deck = deck_level(&points, &tris, up)?;
+    let kept: Vec<u32> = tris
+        .iter()
+        .filter(|t| {
+            let n = (corner(t, 1) - corner(t, 0)).cross(corner(t, 2) - corner(t, 0));
+            n.length() > 0.0 && n.normalize().dot(up) >= 0.9 && (0..3).all(|k| (deck - DECK_BELOW..=deck + DECK_ABOVE).contains(&corner(t, k).dot(up)))
+        })
+        .flatten()
+        .copied()
+        .collect();
+    cut_mesh(&points, kept)
+}
+
+/// A deck's level (along `up`, mesh units): the one with the most up-facing area, to DECK_STEP.
+fn deck_level(points: &[Vec3], tris: &[[u32; 3]], up: Vec3) -> Option<f32> {
+    let corner = |t: &[u32; 3], k: usize| points[t[k] as usize];
     let mut levels: std::collections::HashMap<i64, f32> = std::collections::HashMap::new();
-    for t in &tris {
+    for t in tris {
         let n = (corner(t, 1) - corner(t, 0)).cross(corner(t, 2) - corner(t, 0));
         let area = n.length() * 0.5;
         if area <= 0.0 || n.normalize().dot(up) < 0.9 {
@@ -282,8 +322,11 @@ pub fn deck_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
         let h = (corner(t, 0) + corner(t, 1) + corner(t, 2)).dot(up) / 3.0;
         *levels.entry((h / DECK_STEP).round() as i64).or_default() += area;
     }
-    let deck = levels.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?.0 as f32 * DECK_STEP;
-    let kept: Vec<u32> = tris.iter().filter(|t| (0..3).all(|k| corner(t, k).dot(up) <= deck + DECK_ABOVE)).flatten().copied().collect();
+    Some(levels.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?.0 as f32 * DECK_STEP)
+}
+
+/// The mesh of `points` with only the triangles `kept` (their indices). None if none.
+fn cut_mesh(points: &[Vec3], kept: Vec<u32>) -> Option<Mesh> {
     if kept.is_empty() {
         return None;
     }
@@ -418,6 +461,10 @@ mod tests {
         let deck = deck_only(&mesh, Vec3::Z).unwrap();
         let Some(Indices::U32(kept)) = deck.indices() else { panic!() };
         assert_eq!(kept.len(), 12, "the deck's two triangles and the beam's two: the post's top and side gone");
+        // What's walked on: the deck only, not the beam 0.6 under it.
+        let top = deck_top(&mesh, Vec3::Z).unwrap();
+        let Some(Indices::U32(kept)) = top.indices() else { panic!() };
+        assert_eq!(kept, &(0..6).collect::<Vec<u32>>(), "the deck's two triangles");
     }
 
     #[test]

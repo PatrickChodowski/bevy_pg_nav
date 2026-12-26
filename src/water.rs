@@ -37,6 +37,50 @@ use crate::statics::stamp_footprint;
 
 /// Size of the water mask cells (world units). Recast smooths the staircase edges afterwards.
 const WATER_CELL: f32 = 0.5;
+/// Boats are kept so much further (units) off docks and piers than off other shores (their
+/// radius, water_settings.agent_radius, already), for their hulls.
+const DOCK_CLEARANCE: f32 = 1.5;
+
+/// Water narrower than this (units) next to a dock keeps no extra gap: rivers, portage ends and
+/// tight harbours stayed open to the boats only through it (navcheck, 2026-12-26).
+const DOCK_OPEN_WATER: f32 = 4.0;
+
+/// Every cell within `radius` (cells) of one of `cells` taken out of the water `mask`, but
+/// those with other dry ground (not one of `cells`) within `open` cells: there the water is
+/// narrow and the gap would close it.
+fn clear_round(mask: &mut [bool], cols: usize, rows: usize, cells: &[usize], radius: f32, open: f32) {
+    let dock: std::collections::HashSet<usize> = cells.iter().copied().collect();
+    let before = mask.to_vec();
+    let within = |c: i64, row: i64, rad: f32, f: &mut dyn FnMut(usize) -> bool| {
+        let r = rad.ceil() as i64;
+        for dr in -r..=r {
+            for dc in -r..=r {
+                let (x, y) = (c + dc, row + dr);
+                if x >= 0 && y >= 0 && (x as usize) < cols && (y as usize) < rows && ((dc * dc + dr * dr) as f32) <= rad * rad && !f(y as usize * cols + x as usize) {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    let mut gap = std::collections::HashSet::new();
+    for &i in &dock {
+        let (c, row) = ((i % cols) as i64, (i / cols) as i64);
+        within(c, row, radius, &mut |j| {
+            if before[j] {
+                gap.insert(j);
+            }
+            true
+        });
+    }
+    for j in gap {
+        let (c, row) = ((j % cols) as i64, (j / cols) as i64);
+        if within(c, row, open, &mut |k| before[k] || dock.contains(&k)) {
+            mask[j] = false;
+        }
+    }
+}
+
 /// Colliders need a moment to be registered by physics before Recast can see them.
 const WATER_SOURCES_WAIT_SECS: f32 = 0.5;
 
@@ -397,7 +441,7 @@ fn spawn_water_sources(
     // tree's trunk. (The whole model, a dock's posts' tops were taken for surfaces, and a deck's
     // edge pulled up onto them: onto_ground, pull_in_deck_skirts.)
     // (Level faces only: all deck_heights and Surfaces take.)
-    let mut deck_triangles: Vec<[Vec3; 3]> = statics
+    let deck_triangles: Vec<[Vec3; 3]> = statics
         .iter()
         .filter(|(_, _, s)| s.terrain)
         .filter_map(|(mesh3d, transform, s)| {
@@ -405,6 +449,37 @@ fn spawn_water_sources(
             let up = transform.affine().inverse().transform_vector3(Vec3::Y);
             let cut = match s.shape {
                 crate::statics::NavShape::Deck => crate::statics::deck_only(mesh, up),
+                crate::statics::NavShape::Trunk => crate::statics::trunk_only(mesh, up),
+                _ => None,
+            };
+            Some(crate::statics::world_triangles_where(cut.as_ref().unwrap_or(mesh), transform, |t| crate::statics::level(t) && near(t)))
+        })
+        .flatten()
+        .collect();
+
+    // Docks and piers (the Deck shape): boats kept DOCK_CLEARANCE further off them.
+    let dock_triangles: Vec<[Vec3; 3]> = statics
+        .iter()
+        .filter(|(_, _, s)| s.water && s.shape == crate::statics::NavShape::Deck)
+        .filter_map(|(mesh3d, transform, _)| {
+            let mesh = meshes.get(&mesh3d.0)?;
+            let up = transform.affine().inverse().transform_vector3(Vec3::Y);
+            let cut = crate::statics::deck_only(mesh, up);
+            Some(crate::statics::world_triangles_where(cut.as_ref().unwrap_or(mesh), transform, |t| crate::statics::level(t) && near(t)))
+        })
+        .flatten()
+        .collect();
+
+    // What's walked on of them (ground::Surfaces: onto_ground, pull_in_deck_skirts): a deck's
+    // planks only (deck_top), not its piles' feet under them.
+    let walked_on: Vec<[Vec3; 3]> = statics
+        .iter()
+        .filter(|(_, _, s)| s.terrain)
+        .filter_map(|(mesh3d, transform, s)| {
+            let mesh = meshes.get(&mesh3d.0)?;
+            let up = transform.affine().inverse().transform_vector3(Vec3::Y);
+            let cut = match s.shape {
+                crate::statics::NavShape::Deck => crate::statics::deck_top(mesh, up),
                 crate::statics::NavShape::Trunk => crate::statics::trunk_only(mesh, up),
                 _ => None,
             };
@@ -474,6 +549,16 @@ fn spawn_water_sources(
             }
             stamp_footprint(&mut mask, cols, rows, area.min, WATER_CELL, tri.map(|v| v.xz()));
         }
+        // Round the docks a wider gap: Recast keeps a boat's middle its radius off the edge, and
+        // her hull, longer and wider than that, swung into the piers (2026-12-26).
+        let mut docks = Vec::new();
+        for tri in &dock_triangles {
+            let low = tri[0].y.min(tri[1].y).min(tri[2].y);
+            if low <= area.height + boat_height {
+                crate::statics::footprint_cells(cols, rows, area.min, WATER_CELL, tri.map(|v| v.xz()), |i| docks.push(i));
+            }
+        }
+        clear_round(&mut mask, cols, rows, &docks, DOCK_CLEARANCE / WATER_CELL, DOCK_OPEN_WATER / WATER_CELL);
         let (vertices, indices) = mask_to_mesh(&area, WATER_CELL, cols, rows, &mask);
         if indices.is_empty() {
             info!("[NAV] [water] Water plane at {:?} has no water deep enough for boats", area.min);
@@ -500,7 +585,7 @@ fn spawn_water_sources(
         sources += 1;
     }
     // (Kept for the terrain navmesh, to leave what stands on them where it is: onto_ground.)
-    navgendata.surfaces = std::mem::take(&mut deck_triangles);
+    navgendata.surfaces = walked_on;
     info!("[NAV] [water] {sources} water surface(s), {ceilings} underwater ceiling(s) prepared");
     commands.insert_resource(WaitWaterSources(Timer::from_seconds(WATER_SOURCES_WAIT_SECS, TimerMode::Once)));
 }
@@ -542,6 +627,32 @@ fn generate_when_sources_ready(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Round a dock's cells the water goes out to the radius, no further.
+    #[test]
+    fn docks_cleared_round() {
+        let (cols, rows) = (11, 11);
+        let mut mask = vec![true; cols * rows];
+        mask[5 * cols + 5] = false;
+        clear_round(&mut mask, cols, rows, &[5 * cols + 5], 3.0, 2.0);
+        assert!(!mask[5 * cols + 8] && !mask[2 * cols + 5], "3 cells off: gone");
+        assert!(mask[5 * cols + 9] && mask[1 * cols + 5], "4 off: water");
+        assert!(mask[2 * cols + 2], "the corner past the radius: water");
+    }
+
+    /// Next to a dock in a narrow channel the water stays: no gap where the far bank is near.
+    #[test]
+    fn narrow_water_by_a_dock_stays() {
+        let (cols, rows) = (11, 11);
+        let mut mask = vec![true; cols * rows];
+        for r in 0..rows {
+            mask[r * cols + 9] = false; // the far bank, 4 cells off the dock
+        }
+        mask[5 * cols + 5] = false;
+        clear_round(&mut mask, cols, rows, &[5 * cols + 5], 3.0, 2.0);
+        assert!(mask[5 * cols + 8], "a cell off the bank: kept");
+        assert!(!mask[5 * cols + 2], "open side: gap");
+    }
 
     fn lake() -> WaterArea {
         WaterArea { min: Vec2::new(-10.0, -10.0), max: Vec2::new(10.0, 10.0), height: 0.0 }

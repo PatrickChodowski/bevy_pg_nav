@@ -1,9 +1,17 @@
 //! The terrain's height under a navmesh: a regular grid of heights over a map tile (its plane's
 //! vertices). Island removal (PGNavmesh::islands_removal) tells a roof from the ground by it, and
 //! the terrain navmesh's ground is put back on it (onto_ground).
+//!
+//! In the game, [`TerrainHeights`] keeps the loaded maps' grounds (bevy_pg_scenes fills it as it
+//! builds their terrain), and [`PGNavmesh::feet_height`] stands walkers on the ground itself
+//! where the navmesh lies on it: a coarse navmesh's faces cut through humps and hollows between
+//! their corners, the ground doesn't (the Kirkwall bug reports, 2026-12-26). The navmesh is for
+//! the way; the feet go on the terrain.
 
 use bevy::mesh::{Mesh, VertexAttributeValues};
 use bevy::prelude::*;
+
+use crate::pgnavmesh::PGNavmesh;
 
 /// Heights on a grid: `nx` x `nz` points from `lo` (world XZ), `step` apart; `y[z * nx + x]`.
 #[derive(Clone, Debug)]
@@ -63,6 +71,11 @@ impl Ground {
         Some((h, Vec2::new(dx / self.step.x, dz / self.step.y).length()))
     }
 
+    /// The middle of the grid (world XZ).
+    pub fn middle(&self) -> Vec2 {
+        self.lo + self.step * Vec2::new((self.nx - 1) as f32, (self.nz - 1) as f32) / 2.0
+    }
+
     /// The height at world `p` (bilinear), None off the grid.
     pub fn at(&self, p: Vec2) -> Option<f32> {
         let g = (p - self.lo) / self.step;
@@ -74,6 +87,70 @@ impl Ground {
         let (fx, fz) = (g.x - i, g.y - j);
         let at = |x: f32, z: f32| self.y[z as usize * self.nx + x as usize];
         Some(at(i, j) * (1.0 - fx) * (1.0 - fz) + at(i + 1.0, j) * fx * (1.0 - fz) + at(i, j + 1.0) * (1.0 - fx) * fz + at(i + 1.0, j + 1.0) * fx * fz)
+    }
+}
+
+/// A navmesh corner this near the ground counts as on it (onto_ground puts them there exactly;
+/// heights.png rounds to 16 bits).
+pub const CORNER_ON_GROUND: f32 = 0.05;
+/// So many maps' grounds are kept; past it, the farthest from the newest goes.
+const MAPS_KEPT: usize = 48;
+
+/// The loaded maps' grounds, for feet on the terrain ([`PGNavmesh::feet_height`]).
+#[derive(Resource, Default, Clone)]
+pub struct TerrainHeights {
+    maps: Vec<(String, Ground)>,
+}
+
+impl TerrainHeights {
+    /// `map`'s ground (in place of what it had); the farthest map dropped past MAPS_KEPT.
+    pub fn insert(&mut self, map: &str, ground: Ground) {
+        self.maps.retain(|(m, _)| m != map);
+        let here = ground.middle();
+        self.maps.push((map.to_string(), ground));
+        if self.maps.len() > MAPS_KEPT {
+            if let Some(far) = (0..self.maps.len()).max_by(|a, b| self.maps[*a].1.middle().distance(here).total_cmp(&self.maps[*b].1.middle().distance(here))) {
+                self.maps.remove(far);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, map: &str) {
+        self.maps.retain(|(m, _)| m != map);
+    }
+
+    pub fn len(&self) -> usize {
+        self.maps.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.maps.is_empty()
+    }
+
+    /// The ground's height at world `p` (on the terrain mesh's own triangles); None off every
+    /// map kept.
+    pub fn at(&self, p: Vec2) -> Option<f32> {
+        self.maps.iter().rev().find_map(|(_, g)| g.on_mesh(p).map(|(h, _)| h))
+    }
+}
+
+impl PGNavmesh {
+    /// Where feet stand at `p` on polygon `poly`: on a terrain navmesh's polygon whose corners
+    /// are all on the ground (within CORNER_ON_GROUND), the ground's own height there; else (a
+    /// deck, a floor, a bridge, a water navmesh, the ground not loaded) the polygon's.
+    pub fn feet_height(&self, poly: &u32, p: Vec2, terrain: Option<&TerrainHeights>) -> f32 {
+        let polygon = self.polygon(poly);
+        let on_poly = polygon.get_height(p, self);
+        let Some(terrain) = terrain.filter(|_| self.typ == crate::pgnavmesh::PGNavmeshType::Terrain) else { return on_poly };
+        let on_ground = polygon.vertices.iter().all(|v| {
+            let c = self.vertices[v].loc;
+            terrain.at(c.xz()).is_some_and(|g| (c.y - g).abs() <= CORNER_ON_GROUND)
+        });
+        if on_ground {
+            terrain.at(p).unwrap_or(on_poly)
+        } else {
+            on_poly
+        }
     }
 }
 
@@ -203,6 +280,42 @@ fn closest_on_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Feet on a coarse navmesh's ground triangle stand on the hump under it; on a deck (corners
+    /// off the ground) on the deck; on a water navmesh on the water; without the ground on the face.
+    #[test]
+    fn feet_on_the_ground_not_the_face() {
+        use crate::pgnavmesh::PGNavmeshType;
+        // A hump in the middle of a 7 x 7 grid, 2 apart.
+        let y: Vec<f32> = (0..49).map(|i| if i == 24 { 1.0 } else { 0.0 }).collect();
+        let ground = Ground { lo: Vec2::ZERO, step: Vec2::splat(2.0), nx: 7, nz: 7, y };
+        let mut terrain = TerrainHeights::default();
+        terrain.insert("t", ground);
+        let corners = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(12.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 12.0)];
+        let land = PGNavmesh::from_triangles("t", &corners, &[[2, 1, 0]], PGNavmeshType::Terrain);
+        let poly = *land.polygons.keys().next().unwrap();
+        let top = Vec2::new(6.0, 6.0);
+        assert!(land.feet_height(&poly, top - Vec2::splat(0.01), Some(&terrain)) > 0.98);
+        assert!(land.feet_height(&poly, top - Vec2::splat(0.01), None).abs() < 1e-3, "no ground: the face");
+        let deck = PGNavmesh::from_triangles("d", &corners.map(|c| c + Vec3::Y * 2.0), &[[2, 1, 0]], PGNavmeshType::Terrain);
+        let poly = *deck.polygons.keys().next().unwrap();
+        assert!((deck.feet_height(&poly, Vec2::new(5.0, 5.0), Some(&terrain)) - 2.0).abs() < 1e-3);
+        let water = PGNavmesh::from_triangles("w", &corners, &[[2, 1, 0]], PGNavmeshType::Water);
+        let poly = *water.polygons.keys().next().unwrap();
+        assert!(water.feet_height(&poly, top - Vec2::splat(0.01), Some(&terrain)).abs() < 1e-3);
+    }
+
+    /// Past MAPS_KEPT the farthest map goes, the newest stays.
+    #[test]
+    fn far_maps_dropped() {
+        let mut terrain = TerrainHeights::default();
+        for i in 0..MAPS_KEPT + 3 {
+            terrain.insert(&format!("m{i}"), Ground { lo: Vec2::new(i as f32 * 10.0, 0.0), step: Vec2::ONE, nx: 2, nz: 2, y: vec![i as f32; 4] });
+        }
+        assert_eq!(terrain.len(), MAPS_KEPT);
+        assert_eq!(terrain.at(Vec2::new((MAPS_KEPT + 2) as f32 * 10.0 + 0.5, 0.5)), Some((MAPS_KEPT + 2) as f32));
+        assert_eq!(terrain.at(Vec2::new(0.5, 0.5)), None);
+    }
 
     /// A 2 x 2 grid, 1 apart from (0, 0): heights 0 at x = 0, z = 0 corner, 1 at (1, 0), 2 at
     /// (0, 1), 0 at (1, 1).

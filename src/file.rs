@@ -41,6 +41,21 @@ pub fn nav_json_path(root: &str, name: &str, kind: &str) -> String {
     format!("{0}/{1}/navmesh/{1}_{kind}.{NAV_JSON_EXT}", root.trim_end_matches('/'), name)
 }
 
+/// zstd level of the `zstd-best` feature: Lindisfarne's land (2026-12-26), 40.5 MB raw: ruzstd
+/// fastest 34.6 MB, level 3 23.4, 9 20.6, 19 17.1. ruzstd reads them all.
+#[cfg(feature = "zstd-best")]
+const PACK_LEVEL: i32 = 19;
+
+#[cfg(feature = "zstd-best")]
+fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
+    zstd::bulk::compress(raw, PACK_LEVEL)
+}
+
+#[cfg(not(feature = "zstd-best"))]
+fn pack(raw: &[u8]) -> io::Result<Vec<u8>> {
+    Ok(ruzstd::encoding::compress_to_vec(raw, ruzstd::encoding::CompressionLevel::Fastest))
+}
+
 impl PGNavmesh {
     /// The navmesh as a `.nav.bin` file's bytes.
     pub fn to_bytes(&self) -> io::Result<Vec<u8>> {
@@ -48,7 +63,7 @@ impl PGNavmesh {
         let mut out = Vec::with_capacity(raw.len() / 3 + 8);
         out.extend_from_slice(MAGIC);
         out.push(VERSION);
-        out.extend_from_slice(&ruzstd::encoding::compress_to_vec(raw.as_slice(), ruzstd::encoding::CompressionLevel::Fastest));
+        out.extend_from_slice(&pack(&raw)?);
         Ok(out)
     }
 
