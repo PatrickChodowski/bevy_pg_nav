@@ -90,12 +90,20 @@ fn prepare_terrain_colliders(
     // than the step height and whatever the overrides file says.
     let overrides = navres.overrides.as_ref().and_then(|h| overrides.get(h)).cloned().unwrap_or_default();
     let min_height = navgendata.terrain_settings.as_ref().map(|s| s.walkable_climb).unwrap_or_else(|| NavmeshSettings::default().walkable_climb);
-    let (mut used, mut skipped) = (0, 0);
+    let (mut used, mut skipped, mut away) = (0, 0, 0);
+    // (Recast builds in the tile and its border only: plugin::build_box. The neighbours' objects
+    // beyond it made colliders all the same, 70,000 of them with 8 neighbours loaded, GBs: 8
+    // tiles baked at once ran out of memory, 2026-12-26.)
+    let (box_lo, box_hi) = (tile_min - Vec2::splat(border + 1.0), tile_max + Vec2::splat(border + 1.0));
     for (entity, name, asset, mesh3d, transform) in &objects {
         if !matches!(asset, EditorAsset::Scene(_)) {
             continue; // markers, spawners and water aren't physical obstacles
         }
         let Some(object_mesh) = meshes.get(&mesh3d.0) else { continue };
+        if !world_box_meets(object_mesh, transform, box_lo, box_hi) {
+            away += 1;
+            continue;
+        }
         // (A small thing, a torch post: no obstacle, unless a rule says so.)
         if overrides.rule_for(name).is_none() && world_footprint(object_mesh, transform).max_element() < SMALL_FOOTPRINT {
             skipped += 1;
@@ -117,6 +125,11 @@ fn prepare_terrain_colliders(
             warn!("[NAV] Could not build a {:?} collider for {name}; it won't be an obstacle", plan.shape);
             continue;
         };
+        if plan.shape == NavShape::Solid && plan.terrain {
+            if let Some(volume) = crate::statics::solid_volume(object_mesh, transform) {
+                navgendata.terrain_settings.get_or_insert_with(Default::default).area_volumes.push(volume);
+            }
+        }
         commands.entity(entity).insert((
             collider,
             RigidBody::Static,
@@ -124,7 +137,7 @@ fn prepare_terrain_colliders(
         ));
         used += 1;
     }
-    info!("[NAV] {used} scene object(s) used as navmesh geometry, {skipped} skipped (lower than step height)");
+    info!("[NAV] {used} scene object(s) used as navmesh geometry, {skipped} skipped (lower than step height), {away} beyond the build box");
 
     // info!("Inserting collider for terrain: {:?}", collider_trimesh);
     commands.entity(navgendata.plane_entity).insert((heightfield_collider, RigidBody::Static));
@@ -132,6 +145,21 @@ fn prepare_terrain_colliders(
 }
 
 /// A plane's heightfield collider (centred on the plane, like its mesh).
+/// Whether a mesh's box, placed by `transform`, meets the XZ box `lo`..`hi` (no positions: true).
+fn world_box_meets(mesh: &Mesh, transform: &GlobalTransform, lo: Vec2, hi: Vec2) -> bool {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return true };
+    let (mut a, mut b) = (Vec3::MAX, Vec3::MIN);
+    for p in positions {
+        (a, b) = (a.min(Vec3::from(*p)), b.max(Vec3::from(*p)));
+    }
+    if positions.is_empty() {
+        return true;
+    }
+    let corners = (0..8).map(|i| transform.transform_point(Vec3::new([a.x, b.x][i & 1], [a.y, b.y][i >> 1 & 1], [a.z, b.z][i >> 2 & 1])));
+    let (a, b) = corners.fold((Vec2::MAX, Vec2::MIN), |(a, b), p| (a.min(p.xz()), b.max(p.xz())));
+    !(b.x < lo.x || b.y < lo.y || a.x > hi.x || a.y > hi.y)
+}
+
 fn terrain_collider(mesh: &Mesh, terrain: &TerrainChunk) -> Collider {
     Collider::heightfield(extract_heightfield(mesh), Vec3::new(terrain.dims.x, 1.0, terrain.dims.y))
 }

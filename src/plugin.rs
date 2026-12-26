@@ -180,8 +180,14 @@ pub (crate) struct NavmeshGenerationData {
     pub(crate) height_range: (f32, f32),
     /// Neighbouring terrain planes given colliders for this generation (see [`build_box`]).
     pub(crate) neighbours: Vec<Entity>,
-    /// The plane's terrain heights (for telling roofs from the ground in island removal).
+    /// The plane's terrain heights (for telling roofs from the ground in island removal, and
+    /// putting the navmesh back on the ground: PGNavmesh::onto_ground).
     pub(crate) ground: Option<crate::ground::Ground>,
+    /// The terrain navmesh's scene objects' triangles, world space (water::spawn_water_sources).
+    pub(crate) surfaces: Vec<[Vec3; 3]>,
+    /// The water planes (XZ min, max, height), for where the ground's too deep to wade
+    /// (water::spawn_water_sources).
+    pub(crate) water_areas: Vec<(Vec2, Vec2, f32)>,
 }
 
 /// Width (world units) of the border rerecast leaves out around its build box:
@@ -257,6 +263,8 @@ impl NavmeshGenerationData {
             height_range: (0.0, 0.0),
             neighbours: Vec::new(),
             ground: None,
+            surfaces: Vec::new(),
+            water_areas: Vec::new(),
         };
 
         return ngd;
@@ -294,6 +302,10 @@ fn on_ready_navmesh(
     let water_heights = navgendata.water_heights.clone();
     let tile = navgendata.tile;
     let ground = navgendata.ground.clone();
+    let surfaces = crate::ground::Surfaces::new(&navgendata.surfaces);
+    let navgendata_terrain = navgendata.terrain_settings.clone();
+    let water_areas = navgendata.water_areas.clone();
+    let max_depth = navgendata.terrain_max_water_depth;
 
     for (navmesh_type, ref mut nav_state) in navgendata.recast_handles.iter_mut(){
         if nav_state.1 {continue};
@@ -310,6 +322,21 @@ fn on_ready_navmesh(
         // can put the surface a fraction of a unit above the water. Water is flat: snap exactly.
         if *navmesh_type == PGNavmeshType::Water && !water_heights.is_empty() {
             snap_to_heights(&mut pgn, &water_heights);
+        }
+
+        if *navmesh_type == PGNavmeshType::Terrain {
+            if let Some(ground) = ground.as_ref() {
+                let settings = navgendata_terrain.clone().unwrap_or_default();
+                let cell = settings.agent_radius / settings.cell_size_fraction.max(1e-3);
+                let cell_height = settings.agent_radius / settings.cell_height_fraction.max(1e-3);
+                let moved = pgn.onto_ground(ground, &surfaces, cell, cell_height);
+                info!("[NAV] {moved} of {} terrain navmesh vertices put on the ground", pgn.vertices.len());
+                if let Some(wade) = max_depth {
+                    let deep = |p: Vec2| water_areas.iter().any(|(lo, hi, h)| p.cmpge(*lo).all() && p.cmple(*hi).all() && ground.on_mesh(p).is_some_and(|(g, _)| g <= h - wade));
+                    let pulled = pgn.pull_in_deck_skirts(&surfaces, cell_height * 4.0, cell, deep);
+                    info!("[NAV] {pulled} terrain navmesh vertices of decks' skirts over deep water pulled in");
+                }
+            }
         }
 
         // pgn.cleanup_lower();

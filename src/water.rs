@@ -33,7 +33,7 @@ use bevy_pg_core::prelude::WaterChunk;
 use crate::pgnavmesh::PGNavmeshType;
 use crate::plugin::{NavStatic, NavmeshGenerationData};
 use crate::terrain::CollidersReady;
-use crate::statics::{stamp_footprint, world_triangles};
+use crate::statics::stamp_footprint;
 
 /// Size of the water mask cells (world units). Recast smooths the staircase edges afterwards.
 const WATER_CELL: f32 = 0.5;
@@ -196,6 +196,9 @@ pub(crate) fn mask_to_mesh(area: &WaterArea, cell: f32, cols: usize, rows: usize
 /// Downward-facing quads `lift` above the ground over the mask's cells (cells without ground are
 /// skipped). Facing down makes them unwalkable themselves; their low height leaves the ground
 /// under them without headroom, so Recast drops it from the terrain navmesh.
+/// Under a deck (`decks`: its lowest height over the cell, deck_heights) a quad goes no higher
+/// than halfway from the ground to the deck, more than a `climb` from both; with no room for
+/// that, none.
 pub(crate) fn ceiling_mesh(
     area: &WaterArea,
     cell: f32,
@@ -204,6 +207,8 @@ pub(crate) fn ceiling_mesh(
     mask: &[bool],
     ground: impl Fn(Vec2) -> Option<f32>,
     lift: f32,
+    decks: &[f32],
+    climb: f32,
 ) -> (Vec<Vec3>, Vec<[u32; 3]>) {
     let mut vertices = Vec::new();
     let mut indices = Vec::new();
@@ -215,7 +220,12 @@ pub(crate) fn ceiling_mesh(
             let lo = area.min + Vec2::new(c as f32, r as f32) * cell;
             let hi = (lo + Vec2::splat(cell)).min(area.max);
             let Some(centre) = ground((lo + hi) * 0.5) else { continue };
-            let corner = |x: f32, z: f32| Vec3::new(x, ground(Vec2::new(x, z)).unwrap_or(centre) + lift, z);
+            let deck = decks.get(r * cols + c).copied().unwrap_or(f32::INFINITY);
+            let height = |g: f32| (g + lift).min((g + deck) * 0.5);
+            if no_room_under(deck, centre, climb) {
+                continue;
+            }
+            let corner = |x: f32, z: f32| Vec3::new(x, height(ground(Vec2::new(x, z)).unwrap_or(centre)), z);
             let base = vertices.len() as u32;
             vertices.extend([corner(lo.x, lo.y), corner(hi.x, lo.y), corner(hi.x, hi.y), corner(lo.x, hi.y)]);
             // Clockwise seen from above: the surface faces down.
@@ -224,6 +234,92 @@ pub(crate) fn ceiling_mesh(
         }
     }
     (vertices, indices)
+}
+
+/// A deck this low over the ground (`deck`, INFINITY: none) leaves no room for a ceiling under
+/// it: halfway between them is within a climb of both.
+fn no_room_under(deck: f32, ground: f32, climb: f32) -> bool {
+    deck.is_finite() && (deck - ground) * 0.5 <= climb
+}
+
+/// Where ceiling_mesh leaves no ceiling by a low deck: the seabed there marked unwalkable for
+/// Recast (its spans up to halfway to the deck; the deck's own stay). The cells by a deck run up
+/// to a cell and a half past its planks, and that seabed, open to the sky and within a climb of
+/// the deck, was walked on with it: a raid's landing off a pier's end, in the sea (bug report
+/// 20261226-085956, Lindisfarne).
+pub(crate) fn seabed_by_decks(
+    area: &WaterArea,
+    cell: f32,
+    cols: usize,
+    rows: usize,
+    mask: &[bool],
+    ground: impl Fn(Vec2) -> Option<f32>,
+    decks: &[f32],
+    climb: f32,
+) -> Vec<rerecast::ConvexVolume> {
+    let mut out = Vec::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            if !mask[r * cols + c] {
+                continue;
+            }
+            let lo = area.min + Vec2::new(c as f32, r as f32) * cell;
+            let hi = (lo + Vec2::splat(cell)).min(area.max);
+            let Some(centre) = ground((lo + hi) * 0.5) else { continue };
+            let deck = decks.get(r * cols + c).copied().unwrap_or(f32::INFINITY);
+            if !no_room_under(deck, centre, climb) {
+                continue;
+            }
+            let corners = [lo, Vec2::new(hi.x, lo.y), hi, Vec2::new(lo.x, hi.y)];
+            let lowest = corners.iter().filter_map(|p| ground(*p)).fold(centre, f32::min);
+            out.push(rerecast::ConvexVolume {
+                vertices: corners.to_vec(),
+                min_y: lowest - 1.0,
+                max_y: (centre + deck) * 0.5,
+                area: rerecast::AreaType::NOT_WALKABLE,
+            });
+        }
+    }
+    out
+}
+
+/// For each cell (of `cell` from `area.min`), the lowest of the walkable scene objects' triangles
+/// (`decks`, world space) within `reach` of the water over it or a cell next to it (INFINITY:
+/// none): a dock's deck over deep water. A ceiling at its usual height there could sit less than
+/// a climb above the deck, and Recast's low-hanging obstacle filter would make the ceiling the
+/// floor, a navmesh hanging over the planks (bug report 20261225-212035, Lindisfarne). With no
+/// ceiling at all, the seabed under the deck had the headroom to be walked: a landing snapped to
+/// it (Trebizond, 2026-12-26). One cell wider all round: Recast's columns (the agent radius wide)
+/// along the deck's edge overlap the next cell.
+pub(crate) fn deck_heights(cols: usize, rows: usize, area: &WaterArea, cell: f32, decks: &[[Vec3; 3]], reach: f32) -> Vec<f32> {
+    let mut low = vec![f32::INFINITY; cols * rows];
+    for tri in decks {
+        // (Level faces only: the planks. A dock's posts run down to the seabed, and taken as its
+        // deck they put it under the ground: no ceiling and no seabed marked there, and the
+        // seabed off a pier's end was walked on, Lindisfarne, 2026-12-26.)
+        let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+        if n.length() < 1e-9 || n.normalize().y.abs() < 0.5 {
+            continue;
+        }
+        let (bottom, top) = (tri[0].y.min(tri[1].y).min(tri[2].y), tri[0].y.max(tri[1].y).max(tri[2].y));
+        let (lo, hi) = (tri[0].xz().min(tri[1].xz()).min(tri[2].xz()), tri[0].xz().max(tri[1].xz()).max(tri[2].xz()));
+        let outside = hi.x < area.min.x || hi.y < area.min.y || lo.x > area.max.x || lo.y > area.max.y;
+        if outside || bottom > area.height + reach || top < area.height - reach {
+            continue;
+        }
+        crate::statics::footprint_cells(cols, rows, area.min, cell, tri.map(|v| v.xz()), |i| low[i] = low[i].min(bottom));
+    }
+    let mut out = vec![f32::INFINITY; cols * rows];
+    for r in 0..rows {
+        for c in 0..cols {
+            for b in r.saturating_sub(1)..=(r + 1).min(rows - 1) {
+                for a in c.saturating_sub(1)..=(c + 1).min(cols - 1) {
+                    out[r * cols + c] = out[r * cols + c].min(low[b * cols + a]);
+                }
+            }
+        }
+    }
+    out
 }
 
 /// World-space area of a water plane from its mesh and transform.
@@ -280,11 +376,40 @@ fn spawn_water_sources(
     // standing in water... Only the parts within a boat's height above the water count, so a
     // high bridge doesn't block.
     let boat_height = navgendata.water_settings.as_ref().map(|s| s.agent_height).unwrap_or(2.0);
+    // Only what's in or by this plane's build box (its tile and the borders round it): with its
+    // 8 neighbours loaded, their objects' triangles all in world space took 5 GB and more (a
+    // bake of 8 tiles at once ran out of memory, 2026-12-26), and none are used.
+    let reach = water_border.max(crate::plugin::border_width(&terrain_settings)) + 10.0;
+    let near = |t: &[Vec3; 3]| terrain.as_ref().is_none_or(|g| {
+        let (lo, hi) = g.bounds();
+        crate::statics::meets(t, lo - Vec2::splat(reach), hi + Vec2::splat(reach))
+    });
     let min_water_extent = navgendata.water_settings.as_ref().map(min_recast_extent).unwrap_or(0.0);
     let obstacle_triangles: Vec<[Vec3; 3]> = statics
         .iter()
         .filter(|(_, _, s)| s.water)
-        .filter_map(|(mesh3d, transform, _)| Some(world_triangles(meshes.get(&mesh3d.0)?, transform)))
+        .filter_map(|(mesh3d, transform, _)| Some(crate::statics::world_triangles_where(meshes.get(&mesh3d.0)?, transform, &near)))
+        .flatten()
+        .collect();
+
+    // What people walk on in the terrain navmesh (docks): no ceiling under it. As the terrain
+    // navmesh has it (terrain::prepare_terrain_colliders): a deck without the posts over it, a
+    // tree's trunk. (The whole model, a dock's posts' tops were taken for surfaces, and a deck's
+    // edge pulled up onto them: onto_ground, pull_in_deck_skirts.)
+    // (Level faces only: all deck_heights and Surfaces take.)
+    let mut deck_triangles: Vec<[Vec3; 3]> = statics
+        .iter()
+        .filter(|(_, _, s)| s.terrain)
+        .filter_map(|(mesh3d, transform, s)| {
+            let mesh = meshes.get(&mesh3d.0)?;
+            let up = transform.affine().inverse().transform_vector3(Vec3::Y);
+            let cut = match s.shape {
+                crate::statics::NavShape::Deck => crate::statics::deck_only(mesh, up),
+                crate::statics::NavShape::Trunk => crate::statics::trunk_only(mesh, up),
+                _ => None,
+            };
+            Some(crate::statics::world_triangles_where(cut.as_ref().unwrap_or(mesh), transform, |t| crate::statics::level(t) && near(t)))
+        })
         .flatten()
         .collect();
 
@@ -308,9 +433,16 @@ fn spawn_water_sources(
             }
         }
 
+        navgendata.water_areas.push((area.min, area.max, area.height));
         if let Some(max_depth) = cut_depth {
             let (cols, rows, mask) = water_mask(&area, WATER_CELL, max_depth, ground, |_| false);
-            let (vertices, indices) = ceiling_mesh(&area, WATER_CELL, cols, rows, &mask, ground, ceiling_lift);
+            let decks = deck_heights(cols, rows, &area, WATER_CELL, &deck_triangles, terrain_settings.agent_height);
+            let (vertices, indices) = ceiling_mesh(&area, WATER_CELL, cols, rows, &mask, ground, ceiling_lift, &decks, terrain_settings.walkable_climb);
+            let seabed = seabed_by_decks(&area, WATER_CELL, cols, rows, &mask, ground, &decks, terrain_settings.walkable_climb);
+            if !seabed.is_empty() {
+                info!("[NAV] [water] {} cells of seabed by low decks marked unwalkable", seabed.len());
+                navgendata.terrain_settings.get_or_insert_with(|| terrain_settings.clone()).area_volumes.extend(seabed);
+            }
             if !indices.is_empty() {
                 commands.spawn((
                     Name::new("Underwater navmesh ceiling"),
@@ -367,6 +499,8 @@ fn spawn_water_sources(
         ));
         sources += 1;
     }
+    // (Kept for the terrain navmesh, to leave what stands on them where it is: onto_ground.)
+    navgendata.surfaces = std::mem::take(&mut deck_triangles);
     info!("[NAV] [water] {sources} water surface(s), {ceilings} underwater ceiling(s) prepared");
     commands.insert_resource(WaitWaterSources(Timer::from_seconds(WATER_SOURCES_WAIT_SECS, TimerMode::Once)));
 }
@@ -467,7 +601,7 @@ mod tests {
         // Ground at -3 (deep) for x < 0, -0.2 (wading depth) for x >= 0.
         let ground = |p: Vec2| Some(if p.x < 0.0 { -3.0 } else { -0.2 });
         let (cols, rows, mask) = water_mask(&lake(), 1.0, 0.6, ground, |_| false);
-        let (vertices, indices) = ceiling_mesh(&lake(), 1.0, cols, rows, &mask, ground, 1.0);
+        let (vertices, indices) = ceiling_mesh(&lake(), 1.0, cols, rows, &mask, ground, 1.0, &[], 0.1);
         assert_eq!(indices.len(), 10 * 20 * 2, "only the deep half");
         assert!(vertices.iter().all(|v| v.x <= 0.0), "no ceiling over the wading area");
         // 1 above the deep ground (corners on the x = 0 boundary follow the ground there).
@@ -476,6 +610,40 @@ mod tests {
             let [a, b, c] = tri.map(|i| vertices[i as usize]);
             assert!((b - a).cross(c - a).y < 0.0, "faces down");
         }
+    }
+
+    #[test]
+    fn ceiling_under_a_deck_stays_clear_of_it_and_the_ground() {
+        let ground = |p: Vec2| Some(if p.x < 5.0 { -0.7 } else { -3.0 });
+        let (cols, rows, mask) = water_mask(&lake(), 1.0, 0.6, ground, |_| false);
+        // A 4 x 4 deck at 0.05 over the -0.7 ground, one at 0.5 over -3, and a roof far above.
+        let deck = |x: f32, y: f32| [[Vec3::new(x - 2.0, y, -2.0), Vec3::new(x + 2.0, y, -2.0), Vec3::new(x + 2.0, y, 2.0)], [Vec3::new(x - 2.0, y, -2.0), Vec3::new(x + 2.0, y, 2.0), Vec3::new(x - 2.0, y, 2.0)]];
+        let mut tris = deck(0.0, 0.05).to_vec();
+        tris.extend(deck(7.0, 0.5));
+        tris.extend(deck(-6.0, 6.0));
+        let decks = deck_heights(cols, rows, &lake(), 1.0, &tris, 2.0);
+        let (vertices, _) = ceiling_mesh(&lake(), 1.0, cols, rows, &mask, ground, 1.0, &decks, 0.1);
+        // The quad over the cell centred at (x, z): its highest corner.
+        let at = |x: f32, z: f32| vertices.chunks(4).find(|q| (q.iter().map(|v| v.xz()).sum::<Vec2>() / 4.0).distance(Vec2::new(x, z)) < 1e-3).map_or(f32::NAN, |q| q.iter().map(|v| v.y).fold(f32::MIN, f32::max));
+        assert!((at(0.5, 0.5) - -0.325).abs() < 1e-4, "under the low deck, halfway: {}", at(0.5, 0.5));
+        assert!((at(-2.5, 0.5) - -0.325).abs() < 1e-4, "a cell beyond its edge too");
+        assert!((at(7.5, 0.5) - -2.0).abs() < 1e-4, "under the high deck, its usual lift");
+        assert!((at(-6.5, 0.5) - 0.3).abs() < 1e-4, "under the roof, its usual lift");
+        assert!((at(-8.5, 8.5) - 0.3).abs() < 1e-4, "open water");
+        // A dock's post (upright faces down to the seabed) isn't its deck.
+        let post = [[Vec3::new(0.0, 0.05, 0.0), Vec3::new(0.0, -0.7, 0.0), Vec3::new(0.0, -0.7, 0.3)]];
+        assert!(deck_heights(cols, rows, &lake(), 1.0, &post, 2.0).iter().all(|d| d.is_infinite()), "a post");
+        // A deck less than two climbs over the ground: no ceiling under it.
+        let decks = deck_heights(cols, rows, &lake(), 1.0, &deck(0.0, -0.55), 2.0);
+        let (vertices, _) = ceiling_mesh(&lake(), 1.0, cols, rows, &mask, ground, 1.0, &decks, 0.1);
+        assert!(!vertices.iter().any(|v| v.x.abs() < 1.0 && v.z.abs() < 1.0), "none under it");
+        // Its seabed (to a cell past its edge) marked unwalkable below halfway to it instead.
+        let seabed = seabed_by_decks(&lake(), 1.0, cols, rows, &mask, ground, &decks, 0.1);
+        let at = |x: f32, z: f32| seabed.iter().find(|v| v.vertices[0].x <= x && x <= v.vertices[2].x && v.vertices[0].y <= z && z <= v.vertices[2].y);
+        let under = at(0.5, 0.5).expect("under the deck");
+        assert!((under.max_y - (-0.7 + -0.55) * 0.5).abs() < 1e-4 && under.min_y < -0.7, "{under:?}");
+        assert!(at(-2.5, 0.5).is_some(), "a cell past its edge too");
+        assert!(at(-8.5, 8.5).is_none(), "open water has its ceiling");
     }
 
     #[test]

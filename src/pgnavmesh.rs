@@ -279,6 +279,36 @@ impl PGNavmesh {
         pgn
     }
 
+    /// Puts the terrain navmesh's ground back on the ground (`ground`, the plane's own triangles):
+    /// Recast takes each voxel column at its highest, and its detail mesh follows those, so the
+    /// navmesh stood over the ground, more the steeper it was (+0.18 on the level, +0.55 at a
+    /// slope of 1.4: Bergen, 2026-12-26), and people walking on it floated (doomhalla bug
+    /// reports 20261226-090050, -090423). A vertex goes down onto the ground when it stands over
+    /// it by no more than that (`cell`, `cell_height`: Recast's voxel; 3 cell heights and 3/4 of a
+    /// cell's rise at the slope there), or under it by a cell height. One on a scene object's
+    /// surface (`surfaces`, within 4 cell heights: a dock's planks, a floor), or beside one by no
+    /// more than a cell (its edge), goes to that height instead (Recast lifted the docks'
+    /// navmesh 0.16 over their planks the same way).
+    pub(crate) fn onto_ground(&mut self, ground: &crate::ground::Ground, surfaces: &crate::ground::Surfaces, cell: f32, cell_height: f32) -> usize {
+        let mut moved = 0;
+        for v in self.vertices.values_mut() {
+            if let Some(h) = surfaces.height(v.loc.xz(), v.loc.y, cell_height * 4.0).or_else(|| surfaces.height_beside(v.loc.xz(), v.loc.y, cell_height * 4.0, cell)) {
+                v.loc.y = h;
+                moved += 1;
+                continue;
+            }
+            let Some((g, slope)) = ground.on_mesh(v.loc.xz()) else { continue };
+            let over = v.loc.y - g;
+            let most = 4.0 * cell_height + cell * slope;
+            if over < -cell_height || over > most {
+                continue;
+            }
+            v.loc.y = g;
+            moved += 1;
+        }
+        moved
+    }
+
     /// Drops roofs: a patch (polygons joined over their edges: a roof touches the ground at a
     /// corner at most) no bigger than ROOF_MAX_AREA, standing ROOF_RISE over the terrain
     /// (`ground`; half its vertices at least) and pitched (its faces ROOF_TILT or more off level,
@@ -323,15 +353,19 @@ impl PGNavmesh {
                 gone.extend(polygons.iter().copied());
             }
         }
+        self.remove_polygons(&gone);
+    }
+
+    /// Takes polygons out: their vertices too, unless others still use them (a corner they
+    /// share), and they're no one's neighbours any more.
+    fn remove_polygons(&mut self, gone: &[u32]) {
         if gone.is_empty() {
             return;
         }
         let gone_set: HashSet<u32> = gone.iter().copied().collect();
-        for id in &gone {
+        for id in gone {
             self.polygons.remove(id);
         }
-        // Their vertices, unless the ground's too (at the corner it touches); and they're no
-        // one's neighbours any more.
         let used: HashSet<u32> = self.polygons.values().flat_map(|p| p.vertices.iter().copied()).collect();
         self.vertices.retain(|id, v| {
             v.polygons.retain(|p| !gone_set.contains(p));
@@ -340,6 +374,35 @@ impl PGNavmesh {
         for polygon in self.polygons.values_mut() {
             polygon.neighbours.retain(|n| !gone_set.contains(n));
         }
+    }
+
+    /// Pulls a deck's skirt in: a corner down where the ground is deeper under water than people
+    /// wade (`deep`), on no scene object's surface (`surfaces`, within `near`), of a polygon with
+    /// another corner on one (or beside one by no more than `reach`), goes onto the nearest point of that surface (within a metre), at
+    /// its height. Recast's deck reaches a voxel or so past the planks, and its detail heights
+    /// there are the seabed's: off Lindisfarne's pier's end the land navmesh went down into the
+    /// sea, and a raid landed there (doomhalla bug report 20261226-085956). (Its polygons taken
+    /// out instead, the pier's end went with them: they run from the deck's middle.) The
+    /// shore's own navmesh has no corner on a deck: it stays.
+    pub(crate) fn pull_in_deck_skirts(&mut self, surfaces: &crate::ground::Surfaces, near: f32, reach: f32, deep: impl Fn(Vec2) -> bool) -> usize {
+        // (On it, or beside it by no more than `reach`: between two boards, at its edge.)
+        let on_deck = |l: Vec3| surfaces.at(l.xz(), l.y, near) || surfaces.height_beside(l.xz(), l.y, near, reach).is_some();
+        let mut skirt: HashSet<u32> = HashSet::new();
+        for p in self.polygons.values() {
+            let corners: Vec<(u32, Vec3)> = p.vertices.iter().filter_map(|v| self.vertices.get(v).map(|x| (*v, x.loc))).collect();
+            if corners.iter().any(|(_, l)| on_deck(*l)) {
+                skirt.extend(corners.iter().filter(|(_, l)| !on_deck(*l) && deep(l.xz())).map(|(v, _)| *v));
+            }
+        }
+        let mut moved = 0;
+        for id in skirt {
+            let Some(v) = self.vertices.get_mut(&id) else { continue };
+            if let Some(q) = surfaces.nearest_over(v.loc.xz(), v.loc.y, 1.0) {
+                v.loc = q;
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Drops small disconnected patches (slivers, rooftops). `tile` is the map's XZ rect: a
@@ -970,6 +1033,40 @@ mod roof_tests {
     /// A flat quad from (x0, z0) to (x1, z1) at height y; or pitched: y at z0, y + pitch at z1.
     fn quad(x0: f32, z0: f32, x1: f32, z1: f32, y: f32, pitch: f32) -> [Vec3; 4] {
         [Vec3::new(x0, y, z0), Vec3::new(x1, y, z0), Vec3::new(x1, y + pitch, z1), Vec3::new(x0, y + pitch, z1)]
+    }
+
+    /// Flat ground at 0 (a 0..20 grid): a patch 0.2 over it (Recast's lift) goes onto it; one
+    /// 1.0 over it stays (more than the lift), and one lifted to 0.3 over a deck's planks at 0.15
+    /// goes onto the planks.
+    #[test]
+    fn ground_put_back_on_the_ground() {
+        let ground = Ground { lo: Vec2::ZERO, step: Vec2::splat(4.0), nx: 6, nz: 6, y: vec![0.0; 36] };
+        let mut nav = quads(&[quad(1.0, 1.0, 3.0, 3.0, 0.2, 0.0), quad(5.0, 1.0, 7.0, 3.0, 1.0, 0.0), quad(9.0, 1.0, 11.0, 3.0, 0.3, 0.0)]);
+        let deck = [Vec3::new(8.0, 0.15, 0.0), Vec3::new(12.0, 0.15, 0.0), Vec3::new(8.0, 0.15, 4.0)];
+        let deck2 = [Vec3::new(12.0, 0.15, 0.0), Vec3::new(12.0, 0.15, 4.0), Vec3::new(8.0, 0.15, 4.0)];
+        let surfaces = crate::ground::Surfaces::new(&[deck, deck2]);
+        let moved = nav.onto_ground(&ground, &surfaces, 0.35, 0.0875);
+        assert_eq!(moved, 8);
+        let height = |x: f32| nav.vertices.values().filter(|v| (v.loc.x - x).abs() < 1e-3).map(|v| v.loc.y).next().unwrap();
+        assert_eq!(height(1.0), 0.0);
+        assert_eq!(height(5.0), 1.0);
+        assert_eq!(height(9.0), 0.15);
+    }
+
+    /// A deck at 0.2 (x 0..4) with a skirt past its end (x 4..5) down to a seabed at -0.7: the
+    /// skirt's corners come back to the deck's edge, at its height; a patch of shore beyond (x
+    /// 6..7, its ground not deep) stays.
+    #[test]
+    fn deck_skirts_pulled_in() {
+        let skirt = [Vec3::new(4.0, 0.2, 0.0), Vec3::new(4.6, -0.7, 0.0), Vec3::new(4.6, -0.7, 2.0), Vec3::new(4.0, 0.2, 2.0)];
+        let mut nav = quads(&[quad(0.0, 0.0, 4.0, 2.0, 0.2, 0.0), skirt, quad(6.0, 0.0, 7.0, 2.0, -0.4, 0.0)]);
+        let deck = [[Vec3::new(0.0, 0.2, 0.0), Vec3::new(4.0, 0.2, 0.0), Vec3::new(4.0, 0.2, 2.0)], [Vec3::new(0.0, 0.2, 0.0), Vec3::new(4.0, 0.2, 2.0), Vec3::new(0.0, 0.2, 2.0)]];
+        let surfaces = crate::ground::Surfaces::new(&deck);
+        let moved = nav.pull_in_deck_skirts(&surfaces, 0.35, 0.35, |p| p.x > 4.3 && p.x < 5.5);
+        assert_eq!(moved, 2, "the skirt's two outer corners");
+        assert_eq!(nav.polygons.len(), 6);
+        assert!(nav.vertices.values().filter(|v| v.loc.x < 5.0).all(|v| v.loc.x <= 4.0 + 1e-4 && (v.loc.y - 0.2).abs() < 1e-4));
+        assert!(nav.vertices.values().any(|v| (v.loc.x - 7.0).abs() < 1e-4 && v.loc.y == -0.4), "the shore");
     }
 
     /// Over terrain rising 0.2 a unit along z: a pitched patch 5 over it goes, at the tile's

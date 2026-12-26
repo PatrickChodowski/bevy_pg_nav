@@ -23,7 +23,8 @@
 //! ```
 //!
 //! `shape`: `"mesh"` (default, exact), `"hull"` (convex hull: faster, fills concave parts),
-//! `"box"` (bounding box), `"deck"` (the mesh up to its deck: a dock without its posts),
+//! `"box"` (bounding box), `"solid"` (bounding box, and nothing in its footprint walkable, its
+//! top neither: a table, lower than a step, that people stood on), `"deck"` (the mesh up to its deck: a dock without its posts),
 //! `"trunk"` (the mesh up to TRUNK_HEIGHT over its foot: a tree's trunk, not its crown) or
 //! `"none"` (ignored). `terrain` / `water` (default true): whether the
 //! object takes part in that navmesh. A rule also overrides the low-object skip.
@@ -44,6 +45,9 @@ pub enum NavShape {
     Hull,
     /// The mesh's bounding box.
     Box,
+    /// The bounding box, and its footprint unwalkable to its top (`solid_volume`): a table, lower
+    /// than the climb, whose box top was walked on (Córdoba's, 2026-12-26).
+    Solid,
     /// Not an obstacle at all.
     None,
     /// For the terrain navmesh, the mesh without what rises above its deck (its largest level
@@ -106,7 +110,7 @@ pub fn collider_for(mesh: &Mesh, shape: NavShape) -> Option<Collider> {
         // (A deck's cut by `deck_only` first, which needs the object's up; uncut, the mesh.)
         NavShape::Mesh | NavShape::Deck | NavShape::Trunk => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
         NavShape::Hull => Collider::convex_hull_from_mesh(mesh),
-        NavShape::Box => {
+        NavShape::Box | NavShape::Solid => {
             let (min, max) = local_bounds(mesh)?;
             let size = (max - min).max(Vec3::splat(0.01));
             Some(Collider::compound(vec![(
@@ -117,6 +121,56 @@ pub fn collider_for(mesh: &Mesh, shape: NavShape) -> Option<Collider> {
         }
         NavShape::None => None,
     }
+}
+
+/// A `Solid` object's footprint (its box placed by `transform`, seen from above: the convex hull
+/// of its corners) marked unwalkable from under it to over its top.
+pub fn solid_volume(mesh: &Mesh, transform: &GlobalTransform) -> Option<rerecast::ConvexVolume> {
+    let (lo, hi) = local_bounds(mesh)?;
+    let corners: Vec<Vec3> = (0..8).map(|i| transform.transform_point(Vec3::new([lo.x, hi.x][i & 1], [lo.y, hi.y][i >> 1 & 1], [lo.z, hi.z][i >> 2 & 1]))).collect();
+    let (bottom, top) = corners.iter().fold((f32::MAX, f32::MIN), |(b, t), c| (b.min(c.y), t.max(c.y)));
+    // (Grown by SOLID_MARGIN: Recast marks a cell by its middle, and a rim of cells round a
+    // table's top, their middles just outside its box, stayed walkable, 2026-12-26.)
+    let hull = hull_2d(corners.iter().map(|c| c.xz()).collect());
+    let n = hull.len();
+    // (Each side moved out by the margin, square to it: a corner goes where its two sides meet.)
+    let out_of = |a: Vec2, b: Vec2| { let d = (b - a).normalize_or_zero(); Vec2::new(d.y, -d.x) };
+    let grown = (0..n)
+        .map(|i| {
+            let (prev, v, next) = (hull[(i + n - 1) % n], hull[i], hull[(i + 1) % n]);
+            let (n1, n2) = (out_of(prev, v), out_of(v, next));
+            v + (n1 + n2) / (1.0 + n1.dot(n2)).max(0.1) * SOLID_MARGIN
+        })
+        .collect();
+    Some(rerecast::ConvexVolume { vertices: grown, min_y: bottom - 1.0, max_y: top + 0.5, area: rerecast::AreaType::NOT_WALKABLE })
+}
+
+/// How far past its box a `Solid` object's footprint reaches, all round: Recast fills a cell its
+/// side faces touch, so the box's top reaches up to a cell (0.35) past it, and a cell is marked by
+/// its middle, half a cell more (0.3 left a rim on a table, 17_20, 2026-12-26).
+const SOLID_MARGIN: f32 = 0.55;
+
+/// The convex hull of points, counter-clockwise (monotone chain).
+fn hull_2d(mut p: Vec<Vec2>) -> Vec<Vec2> {
+    p.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
+    p.dedup_by(|a, b| a.distance(*b) < 1e-5);
+    if p.len() < 3 {
+        return p;
+    }
+    let cross = |o: Vec2, a: Vec2, b: Vec2| (a - o).perp_dot(b - o);
+    let mut out: Vec<Vec2> = Vec::new();
+    for pass in 0..2 {
+        let start = out.len();
+        let pts: Vec<Vec2> = if pass == 0 { p.clone() } else { p.iter().rev().copied().collect() };
+        for q in pts {
+            while out.len() >= start + 2 && cross(out[out.len() - 2], out[out.len() - 1], q) <= 0.0 {
+                out.pop();
+            }
+            out.push(q);
+        }
+        out.pop();
+    }
+    out
 }
 
 fn local_bounds(mesh: &Mesh) -> Option<(Vec3, Vec3)> {
@@ -141,8 +195,9 @@ pub fn world_footprint(mesh: &Mesh, transform: &GlobalTransform) -> Vec2 {
     if positions.is_empty() { Vec2::ZERO } else { hi - lo }
 }
 
-/// The mesh's triangles in world space.
-pub fn world_triangles(mesh: &Mesh, transform: &GlobalTransform) -> Vec<[Vec3; 3]> {
+/// A mesh's triangles in world space that `keep` takes (each one as it's made: the rest never
+/// stored).
+pub fn world_triangles_where(mesh: &Mesh, transform: &GlobalTransform, keep: impl Fn(&[Vec3; 3]) -> bool) -> Vec<[Vec3; 3]> {
     let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return Vec::new() };
     let world: Vec<Vec3> = positions.iter().map(|p| transform.transform_point(Vec3::from(*p))).collect();
     let indices: Vec<usize> = match mesh.indices() {
@@ -153,7 +208,21 @@ pub fn world_triangles(mesh: &Mesh, transform: &GlobalTransform) -> Vec<[Vec3; 3
     indices
         .chunks_exact(3)
         .filter_map(|t| Some([*world.get(t[0])?, *world.get(t[1])?, *world.get(t[2])?]))
+        .filter(|t| keep(t))
         .collect()
+}
+
+/// Whether a triangle's XZ box meets the box `lo`..`hi`.
+pub(crate) fn meets(tri: &[Vec3; 3], lo: Vec2, hi: Vec2) -> bool {
+    let (a, b) = (tri[0].xz().min(tri[1].xz()).min(tri[2].xz()), tri[0].xz().max(tri[1].xz()).max(tri[2].xz()));
+    !(b.x < lo.x || b.y < lo.y || a.x > hi.x || a.y > hi.y)
+}
+
+/// Whether a triangle faces up or down more than sideways (a floor, a deck's planks), as
+/// water::deck_heights and ground::Surfaces take them.
+pub(crate) fn level(tri: &[Vec3; 3]) -> bool {
+    let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
+    n.length() >= 1e-9 && n.normalize().y.abs() >= 0.5
 }
 
 /// Up-facing surfaces are put at their level to this (mesh units) to find the deck,
@@ -238,10 +307,16 @@ pub fn world_height(mesh: &Mesh, transform: &GlobalTransform) -> f32 {
 /// centre is inside it, plus cells its edges pass through, so thin walls and posts (whose
 /// footprint is a sliver) still block. The mask covers `origin + (c, r) * cell`, `cols` wide.
 pub fn stamp_footprint(mask: &mut [bool], cols: usize, rows: usize, origin: Vec2, cell: f32, tri: [Vec2; 3]) {
+    footprint_cells(cols, rows, origin, cell, tri, |i| mask[i] = false);
+}
+
+/// Calls `f` with the index of every cell a triangle's ground footprint touches (as
+/// stamp_footprint marks them; a cell may come more than once).
+pub fn footprint_cells(cols: usize, rows: usize, origin: Vec2, cell: f32, tri: [Vec2; 3], mut f: impl FnMut(usize)) {
     let to_cell = |p: Vec2| ((p - origin) / cell).floor();
     let mut mark = |c: f32, r: f32| {
         if c >= 0.0 && r >= 0.0 && (c as usize) < cols && (r as usize) < rows {
-            mask[r as usize * cols + c as usize] = false;
+            f(r as usize * cols + c as usize);
         }
     };
 
@@ -365,5 +440,24 @@ mod tests {
         assert!(collider_for(&mesh, NavShape::Box).is_some());
         assert!(collider_for(&mesh, NavShape::Mesh).is_some());
         assert!(collider_for(&mesh, NavShape::None).is_none());
+        assert!(collider_for(&mesh, NavShape::Solid).is_some());
+        assert_eq!(serde_json::from_str::<NavShape>("\"solid\"").unwrap(), NavShape::Solid);
+    }
+
+    /// A solid object's footprint: its box turned and moved, seen from above, from under it to
+    /// over its top.
+    #[test]
+    fn solid_volume_covers_the_turned_box() {
+        let mesh = Cuboid::new(2.0, 1.0, 4.0).mesh().build();
+        let t = GlobalTransform::from(Transform::from_xyz(10.0, 0.5, 0.0).with_rotation(Quat::from_rotation_y(std::f32::consts::FRAC_PI_2)));
+        let v = solid_volume(&mesh, &t).unwrap();
+        assert_eq!(v.vertices.len(), 4);
+        let (lo, hi) = v.vertices.iter().fold((Vec2::MAX, Vec2::MIN), |(a, b), p| (a.min(*p), b.max(*p)));
+        // (The box 8..12 x -1..1, grown by the margin.)
+        assert!(lo.distance(Vec2::new(7.45, -1.55)) < 1e-4 && hi.distance(Vec2::new(12.55, 1.55)) < 1e-4, "{lo} {hi}");
+        assert!(v.min_y < 0.0 && v.max_y > 1.0);
+        assert_eq!(v.area, rerecast::AreaType::NOT_WALKABLE);
+        let area: f32 = (0..4).map(|i| v.vertices[i].perp_dot(v.vertices[(i + 1) % 4])).sum::<f32>() * 0.5;
+        assert!((area - 3.1 * 5.1).abs() < 1e-3, "counter-clockwise, the 2 x 4 grown to 3.1 x 5.1: {area}");
     }
 }
