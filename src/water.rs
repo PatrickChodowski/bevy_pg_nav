@@ -41,15 +41,17 @@ const WATER_CELL: f32 = 0.5;
 /// radius, water_settings.agent_radius, already), for their hulls.
 const DOCK_CLEARANCE: f32 = 1.5;
 
-/// Water narrower than this (units) next to a dock keeps no extra gap: rivers, portage ends and
-/// tight harbours stayed open to the boats only through it (navcheck, 2026-12-26).
-const DOCK_OPEN_WATER: f32 = 4.0;
+/// Water narrower than this (units) next to a dock keeps no extra gap: rivers, portage ends, tight
+/// harbours and the berths between piers stayed open to the boats only through it (navcheck,
+/// 2026-12-26: 4 closed Palermo's berth between its rows of piers, 9 apart).
+const DOCK_OPEN_WATER: f32 = 6.0;
 
 /// Every cell within `radius` (cells) of one of `cells` taken out of the water `mask`, but
-/// those with other dry ground (not one of `cells`) within `open` cells: there the water is
-/// narrow and the gap would close it.
+/// those with other dry ground within `open` cells: there the water is narrow and the gap would
+/// close it. Each pier (its pieces touching: within PIER_JOINS cells) is its own: another pier
+/// is dry ground to it (two across a river from each other closed it between them, bug report
+/// 20261227-000319).
 fn clear_round(mask: &mut [bool], cols: usize, rows: usize, cells: &[usize], radius: f32, open: f32) {
-    let dock: std::collections::HashSet<usize> = cells.iter().copied().collect();
     let before = mask.to_vec();
     let within = |c: i64, row: i64, rad: f32, f: &mut dyn FnMut(usize) -> bool| {
         let r = rad.ceil() as i64;
@@ -63,23 +65,46 @@ fn clear_round(mask: &mut [bool], cols: usize, rows: usize, cells: &[usize], rad
         }
         true
     };
-    let mut gap = std::collections::HashSet::new();
-    for &i in &dock {
-        let (c, row) = ((i % cols) as i64, (i / cols) as i64);
-        within(c, row, radius, &mut |j| {
-            if before[j] {
-                gap.insert(j);
+    let all: std::collections::HashSet<usize> = cells.iter().copied().collect();
+    let mut done = std::collections::HashSet::new();
+    for &first in cells {
+        if done.contains(&first) {
+            continue;
+        }
+        // (This pier: its cells, touching.)
+        let mut pier = std::collections::HashSet::from([first]);
+        let mut todo = vec![first];
+        while let Some(i) = todo.pop() {
+            let (c, row) = ((i % cols) as i64, (i / cols) as i64);
+            within(c, row, PIER_JOINS, &mut |j| {
+                if all.contains(&j) && pier.insert(j) {
+                    todo.push(j);
+                }
+                true
+            });
+        }
+        done.extend(pier.iter().copied());
+        let mut gap = std::collections::HashSet::new();
+        for &i in &pier {
+            let (c, row) = ((i % cols) as i64, (i / cols) as i64);
+            within(c, row, radius, &mut |j| {
+                if before[j] {
+                    gap.insert(j);
+                }
+                true
+            });
+        }
+        for j in gap {
+            let (c, row) = ((j % cols) as i64, (j / cols) as i64);
+            if within(c, row, open, &mut |k| before[k] || pier.contains(&k)) {
+                mask[j] = false;
             }
-            true
-        });
-    }
-    for j in gap {
-        let (c, row) = ((j % cols) as i64, (j / cols) as i64);
-        if within(c, row, open, &mut |k| before[k] || dock.contains(&k)) {
-            mask[j] = false;
         }
     }
 }
+
+/// A pier's pieces this near (cells) are one pier.
+const PIER_JOINS: f32 = 2.0;
 
 /// Colliders need a moment to be registered by physics before Recast can see them.
 const WATER_SOURCES_WAIT_SECS: f32 = 0.5;
@@ -638,6 +663,33 @@ mod tests {
         assert!(!mask[5 * cols + 8] && !mask[2 * cols + 5], "3 cells off: gone");
         assert!(mask[5 * cols + 9] && mask[1 * cols + 5], "4 off: water");
         assert!(mask[2 * cols + 2], "the corner past the radius: water");
+    }
+
+    /// Two piers across a channel from each other: the water between them stays; round their far
+    /// sides, the gap.
+    #[test]
+    fn water_between_two_piers_stays() {
+        let (cols, rows) = (21, 5);
+        let mut mask = vec![true; cols * rows];
+        let (a, b) = (2 * cols + 6, 2 * cols + 10);
+        mask[a] = false;
+        mask[b] = false;
+        clear_round(&mut mask, cols, rows, &[a, b], 3.0, 3.0);
+        assert!(mask[2 * cols + 8], "between them: water");
+        assert!(!mask[2 * cols + 3] && !mask[2 * cols + 13], "outside them: the gap");
+    }
+
+    /// A pier of pieces is one pier: the gap all round it.
+    #[test]
+    fn a_piers_pieces_are_one() {
+        let (cols, rows) = (21, 9);
+        let mut mask = vec![true; cols * rows];
+        let pier: Vec<usize> = (5..12).map(|c| 4 * cols + c).collect();
+        for &i in &pier {
+            mask[i] = false;
+        }
+        clear_round(&mut mask, cols, rows, &pier, 2.0, 3.0);
+        assert!(!mask[2 * cols + 8], "beside its middle: the gap");
     }
 
     /// Next to a dock in a narrow channel the water stays: no gap where the far bank is near.
