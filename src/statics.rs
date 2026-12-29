@@ -26,6 +26,8 @@
 //! `"box"` (bounding box), `"solid"` (bounding box, and nothing in its footprint walkable, its
 //! top neither: a table, lower than a step, that people stood on), `"deck"` (the mesh up to its deck: a dock without its posts),
 //! `"trunk"` (the mesh up to TRUNK_HEIGHT over its foot: a tree's trunk, not its crown) or
+//! `"stem"` (what stands on the ground of a tree made of loose pieces: its trunk, no leaf; a bush
+//! without one is no obstacle) or
 //! `"none"` (ignored). `terrain` / `water` (default true): whether the
 //! object takes part in that navmesh. A rule also overrides the low-object skip.
 
@@ -58,6 +60,10 @@ pub enum NavShape {
     /// a tree's trunk, so people go round it, without its crown, where the bake found flat
     /// tops to stand on 4-12 up (the southern trees, navcheck 2026-12-25).
     Trunk,
+    /// For the terrain navmesh, a tree's stem alone (`stem_only`): for trees whose leaves are loose
+    /// cards. As a `Trunk` the low ones blocked the way 2 units round a small tree, and flat ones
+    /// were walked on. None (a bush): not an obstacle.
+    Stem,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -108,7 +114,7 @@ pub fn plan_object(name: &str, height: f32, min_height: f32, overrides: &NavOver
 pub fn collider_for(mesh: &Mesh, shape: NavShape) -> Option<Collider> {
     match shape {
         // (A deck's cut by `deck_only` first, which needs the object's up; uncut, the mesh.)
-        NavShape::Mesh | NavShape::Deck | NavShape::Trunk => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
+        NavShape::Mesh | NavShape::Deck | NavShape::Trunk | NavShape::Stem => Collider::trimesh_from_mesh(mesh).or_else(|| Collider::convex_hull_from_mesh(mesh)),
         NavShape::Hull => Collider::convex_hull_from_mesh(mesh),
         NavShape::Box | NavShape::Solid => {
             let (min, max) = local_bounds(mesh)?;
@@ -259,6 +265,72 @@ pub fn trunk_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
     out.insert_attribute(Mesh::ATTRIBUTE_POSITION, points.iter().map(|p| p.to_array()).collect::<Vec<_>>());
     out.insert_indices(Indices::U32(kept));
     Some(out)
+}
+
+/// How much of the mesh's height a piece standing on the ground has to reach to be a stem,
+const STEM_TALL: f32 = 0.5;
+/// how near its lowest point the ground is (a share of the height),
+const STEM_FOOT: f32 = 0.02;
+/// and how many triangles it has at least: a leaf's card has two.
+const STEM_TRIANGLES: usize = 6;
+
+/// The mesh's stems: its pieces (triangles joined by their corners' places) that stand on the
+/// ground and reach half its height or more; of them the triangles that begin under TRUNK_HEIGHT
+/// (`up` as trunk_only's). None: it has no stem.
+pub fn stem_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
+    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { return None };
+    let along = up.length();
+    let up = up.try_normalize()?;
+    let points: Vec<Vec3> = positions.iter().map(|p| Vec3::from(*p)).collect();
+    let indices: Vec<u32> = match mesh.indices() {
+        Some(Indices::U16(i)) => i.iter().map(|&v| v as u32).collect(),
+        Some(Indices::U32(i)) => i.clone(),
+        None => (0..points.len() as u32).collect(),
+    };
+    let level = |v: u32| points[v as usize].dot(up);
+    let (foot, top) = points.iter().map(|p| p.dot(up)).fold((f32::MAX, f32::MIN), |(lo, hi), h| (lo.min(h), hi.max(h)));
+    let tall = top - foot;
+
+    // Points at the same place are one; each points to another of its piece, the last to itself.
+    let mut places: std::collections::HashMap<[i64; 3], usize> = std::collections::HashMap::new();
+    let mut piece: Vec<usize> = Vec::with_capacity(points.len());
+    for (n, p) in points.iter().enumerate() {
+        piece.push(*places.entry([p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).or_insert(n));
+    }
+    fn root(piece: &mut [usize], mut n: usize) -> usize {
+        while piece[n] != n {
+            piece[n] = piece[piece[n]];
+            n = piece[n];
+        }
+        n
+    }
+    let triangles: Vec<&[u32]> = indices.chunks_exact(3).filter(|t| t.iter().all(|&v| (v as usize) < points.len())).collect();
+    for t in &triangles {
+        let a = root(&mut piece, t[0] as usize);
+        for &v in &t[1..] {
+            let b = root(&mut piece, v as usize);
+            piece[b] = a;
+        }
+    }
+    // Each piece's lowest and highest, and its triangles.
+    let mut pieces: std::collections::HashMap<usize, (f32, f32, usize)> = std::collections::HashMap::new();
+    for t in &triangles {
+        let is = pieces.entry(root(&mut piece, t[0] as usize)).or_insert((f32::MAX, f32::MIN, 0));
+        for &v in *t {
+            is.0 = is.0.min(level(v));
+            is.1 = is.1.max(level(v));
+        }
+        is.2 += 1;
+    }
+    let mut kept = Vec::new();
+    for t in &triangles {
+        let (low, high, count) = pieces[&root(&mut piece, t[0] as usize)];
+        let stem = low - foot <= STEM_FOOT * tall && high - low >= STEM_TALL * tall && count >= STEM_TRIANGLES;
+        if stem && t.iter().any(|&v| level(v) <= foot + TRUNK_HEIGHT * along) {
+            kept.extend_from_slice(t);
+        }
+    }
+    cut_mesh(&points, kept)
 }
 
 pub fn deck_only(mesh: &Mesh, up: Vec3) -> Option<Mesh> {
@@ -479,6 +551,34 @@ mod tests {
         let Some(Indices::U32(kept)) = trunk.indices() else { panic!() };
         assert_eq!(kept, &vec![0, 1, 2], "the trunk only");
         assert_eq!(serde_json::from_str::<NavShape>("\"trunk\"").unwrap(), NavShape::Trunk);
+    }
+
+    #[test]
+    fn a_stem_is_kept_without_its_leaves() {
+        // Z up: a three-sided stem to z 6 in two lengths, its corners not shared; a leaf's card
+        // low down and one flat on the ground.
+        let ring = |z: f32| [[0.3, 0.0, z], [-0.2, 0.3, z], [-0.2, -0.3, z]];
+        let mut p: Vec<[f32; 3]> = Vec::new();
+        for (a, b) in [(ring(0.0), ring(3.0)), (ring(3.0), ring(6.0))] {
+            for k in 0..3 {
+                let n = (k + 1) % 3;
+                p.extend([a[k], a[n], b[n], a[k], b[n], b[k]]);
+            }
+        }
+        let leaves = |z: f32| [[1.0, 1.0, z], [2.0, 1.0, z], [2.0, 2.0, z], [1.0, 1.0, z], [2.0, 2.0, z], [1.0, 2.0, z]];
+        let mesh = |p: Vec<[f32; 3]>| {
+            let mut mesh = Mesh::new(bevy::mesh::PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+            mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, p);
+            mesh
+        };
+        p.extend(leaves(1.0));
+        p.extend(leaves(0.0));
+        let stem = stem_only(&mesh(p), Vec3::Z).unwrap();
+        let Some(Indices::U32(kept)) = stem.indices() else { panic!() };
+        assert_eq!(kept, &(0..18).collect::<Vec<u32>>(), "the stem's lower length, which begins under a head's height");
+        // A bush: leaves only.
+        assert!(stem_only(&mesh([leaves(0.0), leaves(1.0)].concat()), Vec3::Z).is_none());
+        assert_eq!(serde_json::from_str::<NavShape>("\"stem\"").unwrap(), NavShape::Stem);
     }
 
     #[test]

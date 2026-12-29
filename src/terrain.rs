@@ -12,7 +12,7 @@ use bevy_pg_core::prelude::TerrainChunk;
 use crate::pgnavmesh::PGNavmeshType;
 use crate::plugin::{NavResources, NavStatic, NavmeshGenerationData};
 use crate::water::{NavSourcesReady, UnderwaterCeiling};
-use crate::statics::{collider_for, deck_only, trunk_only, plan_object, world_footprint, world_height, NavOverrides, NavShape, SMALL_FOOTPRINT};
+use crate::statics::{collider_for, deck_only, stem_only, trunk_only, plan_object, world_footprint, world_height, NavOverrides, NavShape, SMALL_FOOTPRINT};
 use bevy_pg_core::prelude::EditorAsset;
 use crate::tools::{NavRay, IntersectionData, ray_triangle_intersection};
 
@@ -119,8 +119,14 @@ fn prepare_terrain_colliders(
         let decked = match plan.shape {
             NavShape::Deck => deck_only(object_mesh, up),
             NavShape::Trunk => trunk_only(object_mesh, up),
+            NavShape::Stem => stem_only(object_mesh, up),
             _ => None,
         };
+        // (A bush.)
+        if plan.shape == NavShape::Stem && decked.is_none() {
+            skipped += 1;
+            continue;
+        }
         let Some(collider) = collider_for(decked.as_ref().unwrap_or(object_mesh), plan.shape) else {
             warn!("[NAV] Could not build a {:?} collider for {name}; it won't be an obstacle", plan.shape);
             continue;

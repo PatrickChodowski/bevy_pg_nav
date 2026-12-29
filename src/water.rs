@@ -475,6 +475,7 @@ fn spawn_water_sources(
             let cut = match s.shape {
                 crate::statics::NavShape::Deck => crate::statics::deck_only(mesh, up),
                 crate::statics::NavShape::Trunk => crate::statics::trunk_only(mesh, up),
+                crate::statics::NavShape::Stem => Some(crate::statics::stem_only(mesh, up)?),
                 _ => None,
             };
             Some(crate::statics::world_triangles_where(cut.as_ref().unwrap_or(mesh), transform, |t| crate::statics::level(t) && near(t)))
@@ -506,6 +507,7 @@ fn spawn_water_sources(
             let cut = match s.shape {
                 crate::statics::NavShape::Deck => crate::statics::deck_top(mesh, up),
                 crate::statics::NavShape::Trunk => crate::statics::trunk_only(mesh, up),
+                crate::statics::NavShape::Stem => Some(crate::statics::stem_only(mesh, up)?),
                 _ => None,
             };
             Some(crate::statics::world_triangles_where(cut.as_ref().unwrap_or(mesh), transform, |t| crate::statics::level(t) && near(t)))
