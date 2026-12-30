@@ -106,6 +106,39 @@ impl BVH {
         None
     }
 
+    /// Calls `f` with the polygons of each leaf a line on the ground goes over, from `from` on along
+    /// `way`, and how far along (in `way`s) it comes to that leaf's box; nearest first, while it
+    /// returns true.
+    pub(crate) fn along(&self, from: Vec2, way: Vec2, mut f: impl FnMut(&[u32], f32) -> bool) {
+        let mut leaves: Vec<(f32, &[u32])> = Vec::new();
+        let mut visit = |i: u32, stack: &mut Vec<u32>| {
+            let node = &self.data[i as usize];
+            let Some(at) = aabb_entered(&node.aabb, from, way) else { return };
+            match &node.typ {
+                BHVType::Leaf(ids) if !ids.is_empty() => leaves.push((at, ids)),
+                BHVType::Leaf(_) => {}
+                BHVType::Branch(children) => stack.extend(children.iter().copied()),
+            }
+        };
+        let mut stack: Vec<u32> = Vec::new();
+        if self.is_tree() {
+            visit(0, &mut stack);
+            while let Some(i) = stack.pop() {
+                visit(i, &mut stack);
+            }
+        } else {
+            for i in 0..self.data.len() as u32 {
+                visit(i, &mut stack);
+            }
+        }
+        leaves.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (at, ids) in leaves {
+            if !f(ids, at) {
+                return;
+            }
+        }
+    }
+
     /// Calls `f` with each leaf's polygons and its box's squared distance from `p`, nearest leaf
     /// first, while it returns true. False if there's no leaf at all.
     pub(crate) fn nearest_first(&self, p: Vec2, mut f: impl FnMut(&[u32], f32) -> bool) -> bool {
@@ -217,6 +250,24 @@ pub(crate) fn aabb_distance_sq(aabb: &AABB, p: Vec2) -> f32 {
     dx * dx + dz * dz
 }
 
+/// How far along (in `way`s, 0 inside it) a line from `from` on along `way` comes to the box; None: never.
+fn aabb_entered(aabb: &AABB, from: Vec2, way: Vec2) -> Option<f32> {
+    let (mut enter, mut leave) = (0.0f32, f32::INFINITY);
+    for (p, d, lo, hi) in [(from.x, way.x, aabb.min_x, aabb.max_x), (from.y, way.y, aabb.min_z, aabb.max_z)] {
+        let (lo, hi) = (lo - BVH_PAD, hi + BVH_PAD);
+        if d.abs() < 1e-9 {
+            if p < lo || p > hi {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((lo - p) / d, (hi - p) / d);
+        enter = enter.max(a.min(b));
+        leave = leave.min(a.max(b));
+    }
+    (enter <= leave).then_some(enter)
+}
+
 pub(crate) fn aabb_intersects_triangle(aabb: &AABB, p0: Vec2, p1: Vec2, p2: Vec2) -> bool {
     let (min_x, max_x) = (aabb.min_x - BVH_PAD, aabb.max_x + BVH_PAD);
     let (min_z, max_z) = (aabb.min_z - BVH_PAD, aabb.max_z + BVH_PAD);
@@ -289,6 +340,39 @@ fn point_in_triangle(p: Vec2, a: Vec2, b: Vec2, c: Vec2) -> bool {
 mod tests {
     use crate::pgnavmesh::PGNavmesh;
     use bevy::prelude::*;
+
+    /// A slanted ray (the cursor's, from the camera) hits the ground where it comes down, not only
+    /// what's straight under where it starts: pointing at a shore found nothing, and nobody could
+    /// step ashore (doomhalla bug report 20261230-112600). As trying every polygon says.
+    #[test]
+    fn a_slanted_ray_hits_the_ground_it_comes_down_on() {
+        let Ok(bytes) = std::fs::read(crate::file::nav_path("../doomhalla/assets/game_map", "north_europe_11_9", "terrain")) else { return };
+        let nav = PGNavmesh::from_bytes(&bytes).unwrap();
+        assert!(nav.bvh.is_tree());
+        let (lo, hi) = nav.extent().unwrap();
+        let (mut hits, mut took) = (0, std::time::Duration::ZERO);
+        for k in 0..300 {
+            let t = k as f32 / 300.0;
+            let from = Vec3::new(lo.x + (hi.x - lo.x) * t, 50.0, lo.y + (hi.y - lo.y) * (t * 17.0).fract());
+            let way = Vec3::new((k as f32).sin(), -0.9, (k as f32).cos()).normalize();
+            let every = nav
+                .polygons
+                .values()
+                .filter_map(|p| p.ray_intersection(&from, &way, &nav))
+                .min_by(|a, b| a.distance(from).total_cmp(&b.distance(from)));
+            let start = std::time::Instant::now();
+            let found = nav.ray_intersection(&from, &way).map(|(_, at)| at);
+            took += start.elapsed();
+            match (every, found) {
+                (Some(a), Some(b)) => assert!(a.distance(b) < 1e-2, "{from}: {a} vs {b}"),
+                (None, None) => {}
+                _ => panic!("{from} {way}: {every:?} vs {found:?}"),
+            }
+            hits += found.is_some() as usize;
+        }
+        println!("{hits} of 300 hit, {:?} each", took / 300);
+        assert!(hits > 30);
+    }
 
     /// The tree finds what the old flat grid found (has_point, nearest point), on the game's
     /// tiles (skipped without them); prints the times.

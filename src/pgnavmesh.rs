@@ -69,7 +69,28 @@ impl PGNavmesh {
     //     self.aabb = AABB::from_vertices(&locs);
     // }
 
+    /// The first polygon a ray hits, and where. (Straight down, what's under a point: only the box
+    /// it's in; slanted, as the cursor's from the camera, every box it goes over.)
     pub fn ray_intersection(&self, origin: &Vec3, direction: &Vec3) -> Option<(&PGPolygon, Vec3)> {
+        if direction.xz().length_squared() > 1e-12 {
+            let mut first: Option<(&PGPolygon, Vec3, f32)> = None;
+            self.bvh.along(origin.xz(), direction.xz(), |polygons, from_here| {
+                // (Hit already nearer than this box: nothing in it's before it.)
+                if first.as_ref().is_some_and(|(.., t)| *t < from_here) {
+                    return false;
+                }
+                for id in polygons {
+                    let polygon = self.polygon(id);
+                    let Some(at) = polygon.ray_intersection(origin, direction, self) else { continue };
+                    let t = (at - origin).dot(*direction) / direction.length_squared();
+                    if first.as_ref().is_none_or(|(.., was)| t < *was) {
+                        first = Some((polygon, at, t));
+                    }
+                }
+                true
+            });
+            return first.map(|(polygon, at, _)| (polygon, at));
+        }
         self.bvh.find_at(origin.xz(), |polygons| {
             polygons.iter().find_map(|polygon_id| {
                 let polygon = self.polygon(polygon_id);
